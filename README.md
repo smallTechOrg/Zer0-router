@@ -162,6 +162,10 @@ Integration tests (`internal/integration`) drive `server.New`, the same route ta
 
 `GET /metrics` (Prometheus, `router0_*` names; see `config/alerts.yaml`). Budgets and balances: `router0_key_skips_total{provider,reason}` (`rate_limited`, `credits_exhausted`, `budget_exhausted`), `router0_spend_usd_total{provider}` (estimated), `router0_balance_polls_total{provider,result}`, `router0_spend_reconcile_total{status}`, `GET /healthz` (`{"status":"ok","db":"ok"}`). Logs are JSON on stdout with `service: router0`; one `request_completed` line per inference request.
 
+### MCP endpoint (read-only, for Zer0)
+
+The gateway (`router0-gateway`) serves `POST /mcp` (MCP, Streamable HTTP, JSON only) with tools `list_models`, `list_providers`, `get_credits` and `get_usage`. It is disabled unless `ROUTER0_MCP_TOKEN` (bearer token, comma-separated list allowed, separate from `r0-sk-...` tokens) is set; `ROUTER0_MCP_ORG` (org UUID the token is bound to) is then required. Nothing is writable and no key or token values are returned. Details in `spec/api.md`.
+
 ## Layout
 
 ```
@@ -173,6 +177,7 @@ internal/auth/ orgs/ tokens/       JWT, orgs, service tokens
 internal/keys/ keystate/ catalog/  provider keys + priority, cooldown state, model catalog
 internal/routing/ providers/       candidate plans + failover, provider adapters
 internal/handlers/ metadata/ metrics/
+internal/mcp/        read-only MCP server (/mcp)
 internal/testutil/mockprovider/    scripted OpenAI-compatible mock provider
 internal/integration/              Phase 1 integration tests (build tag: integration)
 migrations/          SQL migrations (run automatically on start)

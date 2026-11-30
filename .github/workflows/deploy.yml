@@ -35,6 +35,7 @@ jobs:
       VPC_SUBNET: ${{ vars.GCP_VPC_SUBNET }}
       ADMIN_EMAIL: ${{ vars.ROUTER0_ADMIN_EMAIL }}
       DB_MAX_CONNS: ${{ vars.ROUTER0_DB_MAX_CONNS }}
+      MCP_ORG: ${{ vars.ROUTER0_MCP_ORG }}   # org id the read-only MCP token is bound to (required with ROUTER0_MCP_TOKEN)
       GATEWAY_SERVICE: router0-gateway
       DASHBOARD_SERVICE: router0-dashboard
     steps:
@@ -76,8 +77,8 @@ jobs:
             --concurrency 80
             --memory 512Mi
             --timeout 900                # long streaming completions
-            --set-env-vars "LOG_LEVEL=info,ADMIN_EMAIL=${ADMIN_EMAIL},DB_MAX_CONNS=${DB_MAX_CONNS:-1},ROUTER0_RECORDER_SYNC=true"
-            --set-secrets "DATABASE_URL=router0-database-url:latest,AES_KEY=router0-aes-key:latest,JWT_SECRET=router0-jwt-secret:latest,ADMIN_PASSWORD=router0-admin-password:latest"
+            --set-env-vars "LOG_LEVEL=info,ADMIN_EMAIL=${ADMIN_EMAIL},DB_MAX_CONNS=${DB_MAX_CONNS:-1},ROUTER0_RECORDER_SYNC=true,ROUTER0_MCP_ORG=${MCP_ORG}"
+            --set-secrets "DATABASE_URL=router0-database-url:latest,AES_KEY=router0-aes-key:latest,JWT_SECRET=router0-jwt-secret:latest,ADMIN_PASSWORD=router0-admin-password:latest,ROUTER0_MCP_TOKEN=router0-mcp-token:latest"
             --quiet
           )
           if [ -n "${CLOUDSQL_INSTANCE}" ]; then

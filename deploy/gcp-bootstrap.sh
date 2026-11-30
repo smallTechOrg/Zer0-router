@@ -100,6 +100,8 @@ create_secret router0-aes-key "$(openssl rand -hex 32)"
 create_secret router0-jwt-secret "$(openssl rand -base64 48 | tr -d '\n')"
 create_secret router0-nextauth-secret "$(openssl rand -base64 32 | tr -d '\n')"
 create_secret router0-admin-password "${ADMIN_PASSWORD:-unused-existing}"
+# Bearer token for the read-only /mcp endpoint (Zer0). Inert until repo variable ROUTER0_MCP_ORG is set.
+create_secret router0-mcp-token "r0-mcp-$(openssl rand -hex 24)"
 
 if [ -n "${CLOUDSQL_INSTANCE:-}" ]; then
   say "Cloud SQL: database + user on ${CLOUDSQL_INSTANCE}"
@@ -129,7 +131,7 @@ else
 fi
 
 say "Runtime SA may read the secrets"
-for s in router0-aes-key router0-jwt-secret router0-nextauth-secret router0-admin-password router0-database-url; do
+for s in router0-aes-key router0-jwt-secret router0-nextauth-secret router0-admin-password router0-database-url router0-mcp-token; do
   g secrets add-iam-policy-binding "$s" --member "serviceAccount:${RUNTIME_SA}" \
     --role roles/secretmanager.secretAccessor >/dev/null
 done

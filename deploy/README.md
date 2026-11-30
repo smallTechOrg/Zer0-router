@@ -30,7 +30,7 @@ CLOUDSQL_INSTANCE=<project>:us-central1:<instance> ./deploy/gcp-bootstrap.sh
 The script is idempotent. It enables APIs, creates the Artifact Registry repo,
 the deploy/runtime service accounts, the Secret Manager secrets (`router0-aes-key`,
 `router0-jwt-secret`, `router0-nextauth-secret`, `router0-admin-password`,
-`router0-database-url`), the GitHub OIDC trust, and sets the repository variables
+`router0-database-url`, `router0-mcp-token`), the GitHub OIDC trust, and sets the repository variables
 the workflow reads. Existing secrets are never overwritten: **do not rotate
 `router0-aes-key`** unless you are happy to lose every stored provider key
 (they are AES-GCM encrypted with it).
@@ -57,6 +57,11 @@ both URLs in the run summary.
 - `--timeout 900`: long streaming completions.
 - Provider keys are entered in the dashboard by each org (BYOK); none are deployed.
 - `DB_MAX_CONNS` (optional env var) caps the gateway's connection pool.
+- Read-only MCP endpoint `POST /mcp` (for the Zer0 master agent) is served by the **gateway** (`router0-gateway`),
+  not the dashboard. Secret `router0-mcp-token` (create it before the first deploy that includes it; the bootstrap
+  script does) is the bearer token; repo variable `ROUTER0_MCP_ORG` is the org id it is bound to. Without
+  `ROUTER0_MCP_ORG` the endpoint stays disabled (401). Read the token with
+  `gcloud secrets versions access latest --secret router0-mcp-token` and give it to Zer0.
 
 ## First login
 

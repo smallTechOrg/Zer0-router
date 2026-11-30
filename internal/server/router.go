@@ -6,7 +6,9 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -20,6 +22,7 @@ import (
 	"github.com/zer0-router/zer0/internal/handlers"
 	"github.com/zer0-router/zer0/internal/keys"
 	"github.com/zer0-router/zer0/internal/keystate"
+	"github.com/zer0-router/zer0/internal/mcp"
 	"github.com/zer0-router/zer0/internal/metadata"
 	"github.com/zer0-router/zer0/internal/models"
 	"github.com/zer0-router/zer0/internal/orgs"
@@ -45,6 +48,8 @@ type Deps struct {
 	Inference handlers.InferenceConfig
 	// Balance tunes the balance poller (interval, fetcher). Its loop is started by main, not Build.
 	Balance balance.Options
+	// MCP overrides the MCP server config; nil reads ROUTER0_MCP_TOKEN / ROUTER0_MCP_ORG.
+	MCP *mcp.Config
 }
 
 // App is a built gateway: the HTTP handler plus the components main needs for
@@ -161,6 +166,26 @@ func Build(d Deps) *App {
 		r.Use(serviceToken)
 		r.Get("/v1/models", v1Catalog.ListModels)
 		r.Post("/v1/chat/completions", inferenceHandler.ChatCompletions)
+	})
+
+	// MCP (read-only, for the Zer0 master agent). Own bearer token, bound to one org;
+	// with no token configured it is disabled and answers 401.
+	mcpCfg := mcp.Config{}
+	if d.MCP != nil {
+		mcpCfg = *d.MCP
+	} else if c, err := mcp.ConfigFromEnv(os.Getenv); err != nil {
+		slog.Error("mcp: disabled", "error", err)
+	} else {
+		mcpCfg = c
+	}
+	if len(mcpCfg.Tokens) > 0 && mcpCfg.OrgID == "" {
+		slog.Error("mcp: disabled, ROUTER0_MCP_ORG missing")
+		mcpCfg.Tokens = nil
+	}
+	r.Method(http.MethodPost, "/mcp", mcp.New(mcpCfg, mcp.NewPGStore(pool, catalogRepo, keyRepo)))
+	r.Get("/mcp", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Allow", "POST")
+		w.WriteHeader(http.StatusMethodNotAllowed)
 	})
 
 	// Dashboard API (JWT, org-scoped). Writes need org role owner/admin.
