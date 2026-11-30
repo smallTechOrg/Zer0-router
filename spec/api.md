@@ -289,6 +289,23 @@ Query: `limit` (default 50, max 200), `before` (RFC3339 cursor on `created_at`),
 | `GET`/`POST` | `/admin/provider-keys`, `/admin/models`, `/admin/discovery`, `/admin/perf-test` | Unchanged (legacy global discovery) |
 | `POST` | `/admin/pool/reset`, `GET /admin/pool/{user_id}` | Removed in Phase 1 (pools no longer exist) |
 
+## MCP (read-only, for Zer0) — served by `router0-gateway`
+
+`POST /mcp`: MCP over Streamable HTTP, stateless, JSON responses only (no SSE, no session id), JSON-RPC 2.0: `initialize` (echoes the client's `protocolVersion` if `2025-06-18` or `2025-03-26`, else `2025-06-18`), `notifications/initialized` (202), `ping`, `tools/list`, `tools/call`. No batches. `GET /mcp` answers 405. Reference contract: tools0 `spec/mcp.md`.
+
+**Auth:** `Authorization: Bearer <ROUTER0_MCP_TOKEN>` (comma-separated list allowed; compared in constant time). Separate from `r0-sk-…` service tokens. Unset or empty = endpoint disabled, every call 401 with a JSON-RPC error body. The token is bound to one org by `ROUTER0_MCP_ORG` (org UUID; required when a token is set, otherwise the endpoint stays disabled), so no argument can name another org.
+
+Every tool has `annotations.readOnlyHint: true` and an `inputSchema`; results carry `structuredContent` plus the same JSON as text. Bad arguments and backend failures are `isError: true` results. No tool returns provider keys or token values. Zer0's injected `audience`, `conversation` and `asker_slack_id` are not declared (router0 data is org-level, not per-asker).
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `list_models` | `query?`, `limit?` (1–200, default 50) | `models` [`id`, `providers`, `alias_of?`], `total`, `truncated` |
+| `list_providers` | none | `providers` [`provider`, `keys`, `active_keys`, `month_spend_usd`], `month` |
+| `get_credits` | none | `keys` [`provider`, `label`, `status`, `month_spend_usd`, `monthly_budget_usd`, `balance_status`, `remaining_usd`, `limit_usd`, `balance_polled_at`] (only OpenRouter has live balances) |
+| `get_usage` | `period?` (`today`, `7d`, `30d` default, `this_month`, `last_month`), `group_by?` (`model` default, `token`, `provider`), `limit?` (1–100, default 20) | `groups` [`key`, `requests`, `errors`, `input_tokens`, `output_tokens`, `estimated_cost_usd`] by cost desc, `total`, `truncated`, `from`, `to` |
+
+Costs are router0's estimates from the request log, not provider invoices.
+
 ## Operational
 
 - `GET /healthz` → `{"status":"ok","db":"ok"}` (database only; 503 with `"db":"error"` when Postgres is unreachable).
