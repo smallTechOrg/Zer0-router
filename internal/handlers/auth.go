@@ -22,10 +22,27 @@ type AuthHandler struct {
 	pool      *pgxpool.Pool
 	orgs      *orgs.Repository
 	jwtSecret string
+	// passwordLoginOff closes email/password login and invite registration
+	// (Zer0 sign-in on, ROUTER0_LEGACY_LOGIN not true).
+	passwordLoginOff bool
 }
 
 func NewAuthHandler(pool *pgxpool.Pool, jwtSecret string) *AuthHandler {
 	return &AuthHandler{pool: pool, orgs: orgs.NewRepository(pool), jwtSecret: jwtSecret}
+}
+
+// WithPasswordLogin enables or disables email/password login and invite registration.
+func (h *AuthHandler) WithPasswordLogin(allowed bool) *AuthHandler {
+	h.passwordLoginOff = !allowed
+	return h
+}
+
+func (h *AuthHandler) passwordLoginClosed(w http.ResponseWriter) bool {
+	if h.passwordLoginOff {
+		writeError(w, http.StatusForbidden, "forbidden", "legacy_login_disabled", "Email/password sign-in is disabled; use Sign in with Google")
+		return true
+	}
+	return false
 }
 
 type registerReq struct {
@@ -50,6 +67,9 @@ type regError struct {
 func (e *regError) Error() string { return e.code }
 
 func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
+	if h.passwordLoginClosed(w) {
+		return
+	}
 	var req registerReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "validation_error", "invalid_json", "Invalid request body")
@@ -182,6 +202,9 @@ type loginReq struct {
 }
 
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
+	if h.passwordLoginClosed(w) {
+		return
+	}
 	var req loginReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "validation_error", "invalid_json", "Invalid request body")
@@ -209,16 +232,23 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var orgOut *orgJSON
-	orgID := ""
 	if o, err := h.orgs.GetForUser(ctx, userID); err == nil {
 		orgOut = &orgJSON{ID: o.ID, Name: o.Name, Role: o.Role}
-		orgID = o.ID
 	} else if !errors.Is(err, orgs.ErrNoOrg) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "db_error", "Failed to load org")
 		return
 	}
+	h.writeSession(w, userID, req.Email, role, status, orgOut)
+}
 
-	accessToken, err := auth.IssueAccessToken(h.jwtSecret, userID, req.Email, role, orgID)
+// writeSession issues router0's own access + refresh tokens (the same session for
+// password and Zer0 sign-in) and writes the login response.
+func (h *AuthHandler) writeSession(w http.ResponseWriter, userID, email, role, status string, orgOut *orgJSON) {
+	orgID := ""
+	if orgOut != nil {
+		orgID = orgOut.ID
+	}
+	accessToken, err := auth.IssueAccessToken(h.jwtSecret, userID, email, role, orgID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "jwt_failed", "Failed to issue token")
 		return
@@ -243,7 +273,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		"refresh_token": refreshToken,
 		"user": map[string]interface{}{
 			"id":     userID,
-			"email":  req.Email,
+			"email":  email,
 			"role":   role,
 			"status": status,
 		},
