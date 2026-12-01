@@ -207,4 +207,4 @@ spec/                product and engineering specs
 
 ## Deployment example
 
-`docker-compose.yml` is a **deployment example only** (a PostgreSQL service; there is no Redis). It is not used for local development or tests. Run the gateway binary (`make build`) next to any PostgreSQL 14+ and set `DATABASE_URL`, `AES_KEY`, `JWT_SECRET`; running several instances behind a load balancer is safe because Postgres is the source of truth for tokens and key state (expect up to a few seconds of key-state cache staleness, and up to 30 s for token revocation to reach other instances).
+`docker-compose.yml` is a **deployment example only** (a PostgreSQL service; there is no Redis). It is not used for local development or tests. Run the gateway binary (`make build`) next to any PostgreSQL 14+ and set `DATABASE_URL`, `AES_KEY`, `JWT_SECRET` (to rotate `AES_KEY`, see [Rotating AES_KEY](deploy/README.md#rotating-aes_key)); running several instances behind a load balancer is safe because Postgres is the source of truth for tokens and key state (expect up to a few seconds of key-state cache staleness, and up to 30 s for token revocation to reach other instances).

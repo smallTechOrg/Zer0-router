@@ -85,6 +85,16 @@ jobs:
                 "ROUTER0_MCP_ORG=${MCP_ORG}" "ROUTER0_DASHBOARD_URL=${DASH_URL%/}"
                 "ROUTER0_ZER0_ISSUER=${ZER0_ISSUER}" "ROUTER0_ZER0_CLIENT_ID=${ZER0_CLIENT_ID:-router0}" "ROUTER0_ZER0_TENANT_ORGS=${ZER0_TENANT_ORGS}")
           SECRETS="DATABASE_URL=router0-database-url:latest,AES_KEY=router0-aes-key:latest,JWT_SECRET=router0-jwt-secret:latest,ROUTER0_MCP_TOKEN=router0-mcp-token:latest,ROUTER0_ZER0_CLIENT_SECRET=router0-zer0-client-secret:latest"
+          # AES key rotation (deploy/README.md): mount AES_KEY_PREVIOUS only while secret
+          # router0-aes-key-previous exists. Reads metadata only, never the secret value.
+          if err="$(gcloud secrets describe router0-aes-key-previous --format='value(name)' 2>&1 >/dev/null)"; then
+            SECRETS="${SECRETS},AES_KEY_PREVIOUS=router0-aes-key-previous:latest"
+            echo "AES_KEY_PREVIOUS: mounting secret router0-aes-key-previous (rotation in progress)"
+          elif grep -q 'NOT_FOUND' <<<"${err}"; then
+            echo "AES_KEY_PREVIOUS: secret router0-aes-key-previous not present (no rotation)"
+          else
+            echo "::warning::cannot check secret router0-aes-key-previous (re-run deploy/gcp-bootstrap.sh to grant the deploy SA secretmanager.viewer on it); AES_KEY_PREVIOUS not mounted"
+          fi
           ENV_VARS="^|^$(IFS='|'; echo "${envs[*]}")"
           args=(
             --image "${REGISTRY}/gateway:${GITHUB_SHA}"
