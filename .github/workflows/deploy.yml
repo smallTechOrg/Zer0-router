@@ -35,6 +35,9 @@ jobs:
       VPC_SUBNET: ${{ vars.GCP_VPC_SUBNET }}
       ADMIN_EMAIL: ${{ vars.ROUTER0_ADMIN_EMAIL }}
       DB_MAX_CONNS: ${{ vars.ROUTER0_DB_MAX_CONNS }}
+      # Public URLs: always the domains (deploys pass --no-default-url, so there is no run.app URL).
+      GATEWAY_URL: ${{ vars.ROUTER0_GATEWAY_URL || 'https://api.router0.smalltech.in' }}
+      DASH_URL: ${{ vars.ROUTER0_DASHBOARD_URL || 'https://router0.smalltech.in' }}
       MCP_ORG: ${{ vars.ROUTER0_MCP_ORG }}   # org id the read-only MCP token is bound to (required with ROUTER0_MCP_TOKEN)
       # Zer0 identity (all optional; unset = today's behaviour). The client secret is the
       # Secret Manager secret router0-zer0-client-secret, mounted only when ZER0_ISSUER is set.
@@ -71,14 +74,9 @@ jobs:
           cache-to: type=gha,mode=max,scope=gateway
 
       - name: Deploy gateway to Cloud Run
-        env:
-          CUSTOM_DASH_URL: ${{ vars.ROUTER0_DASHBOARD_URL }}   # optional
         run: |
           set -euo pipefail
-          # Dashboard base URL for the links in MCP tool results: the custom domain when the
-          # optional repo variable ROUTER0_DASHBOARD_URL is set, else the dashboard's stable
-          # run.app URL (same rule as the dashboard deploy step below).
-          DASH_URL="${CUSTOM_DASH_URL:-https://${DASHBOARD_SERVICE}-${PROJECT_NUMBER}.${REGION}.run.app}"
+          # DASH_URL (job env) is the dashboard base URL for the links in MCP tool results.
           # Env vars joined with "|" (gcloud's ^|^ delimiter syntax), because
           # ROUTER0_ZER0_TENANT_ORGS may contain commas.
           envs=(LOG_LEVEL=info "ADMIN_EMAIL=${ADMIN_EMAIL}" "DB_MAX_CONNS=${DB_MAX_CONNS:-1}" ROUTER0_RECORDER_SYNC=true
@@ -96,6 +94,7 @@ jobs:
             --region "${REGION}"
             --service-account "${RUNTIME_SA}"
             --allow-unauthenticated      # the gateway authenticates callers itself (service tokens / JWT)
+            --no-default-url             # reached only at its domain (GATEWAY_URL)
             --port 8080
             --min-instances 0
             --max-instances 1            # single instance: key-state cache, Gemini thought-signature cache
@@ -115,13 +114,11 @@ jobs:
             args+=(--network "${VPC_NETWORK}" --subnet "${VPC_SUBNET:-${VPC_NETWORK}}" --vpc-egress private-ranges-only)
           fi
           gcloud run deploy "${GATEWAY_SERVICE}" "${args[@]}"
-          URL=$(gcloud run services describe "${GATEWAY_SERVICE}" --region "${REGION}" --format='value(status.url)')
-          echo "GATEWAY_URL=${URL}" >> "$GITHUB_ENV"
-          echo "Gateway: ${URL}"
+          echo "Gateway: ${GATEWAY_URL}"
 
       - name: Gateway smoke test
         run: |
-          # /health, not /healthz: Cloud Run's front end reserves /healthz on run.app URLs.
+          # /health, not /healthz: Google's front end reserves /healthz.
           for i in $(seq 1 15); do
             if curl -fsS "${GATEWAY_URL}/health" | tee /dev/stderr | grep -q '"status":"ok"'; then exit 0; fi
             sleep 4
@@ -141,19 +138,15 @@ jobs:
           cache-to: type=gha,mode=max,scope=dashboard
 
       - name: Deploy dashboard to Cloud Run
-        env:
-          CUSTOM_DASH_URL: ${{ vars.ROUTER0_DASHBOARD_URL }}
         run: |
           set -euo pipefail
-          # Cloud Run's stable URL format; NextAuth needs its own public URL.
-          DASH_URL="https://${DASHBOARD_SERVICE}-${PROJECT_NUMBER}.${REGION}.run.app"
-          # Custom domain (repo variable ROUTER0_DASHBOARD_URL) wins once its DNS resolves.
-          DASH_URL="${CUSTOM_DASH_URL:-$DASH_URL}"
+          # NextAuth needs its own public URL: DASH_URL (job env), the dashboard's domain.
           gcloud run deploy "${DASHBOARD_SERVICE}" \
             --image "${REGISTRY}/dashboard:${GITHUB_SHA}" \
             --region "${REGION}" \
             --service-account "${RUNTIME_SA}" \
             --allow-unauthenticated \
+            --no-default-url \
             --port 8080 \
             --min-instances 0 \
             --max-instances 2 \
@@ -161,9 +154,6 @@ jobs:
             --set-env-vars "ROUTER_BASE_URL=${GATEWAY_URL},NEXTAUTH_URL=${DASH_URL}" \
             --set-secrets "NEXTAUTH_SECRET=router0-nextauth-secret:latest" \
             --quiet
-          # DASH_URL (project-number form) is the canonical, stable URL; the service's other
-          # run.app URL form serves the same app. The deploy SA is scoped to these two
-          # services and cannot list namespace revisions, so no follow-up `services update`.
           echo "DASHBOARD_URL=${DASH_URL}" >> "$GITHUB_ENV"
 
       - name: Dashboard smoke test
