@@ -48,7 +48,7 @@ type pendingCode struct {
 	claims                        jwt.MapClaims
 }
 
-func newZer0Env(t *testing.T, legacy bool) *zer0Env {
+func newZer0Env(t *testing.T) *zer0Env {
 	t.Helper()
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
@@ -93,7 +93,6 @@ func newZer0Env(t *testing.T, legacy bool) *zer0Env {
 		Issuer: e.is.URL, ClientID: "router0", ClientSecret: "client-secret",
 		TenantOrgs:  map[string]string{"smalltech": e.orgID},
 		RedirectURL: "https://router0.example/auth/zer0/callback",
-		LegacyLogin: legacy,
 	}
 	app := Build(Deps{Pool: pool, JWTSecret: testJWTSecret, Zer0: &cfg, MCP: &mcp.Config{Tokens: []string{"mcp-tok"}, OrgID: e.orgID}})
 	t.Cleanup(func() { _ = app.Close(context.Background()) })
@@ -176,11 +175,11 @@ func errCode(m map[string]any) string {
 }
 
 func TestZer0WebSignIn(t *testing.T) {
-	e := newZer0Env(t, false)
+	e := newZer0Env(t)
 	ctx := context.Background()
 
 	// Login page config.
-	if _, m := e.do(http.MethodGet, "/auth/config", "", ""); m["google_sign_in"] != true || m["legacy_login"] != false {
+	if _, m := e.do(http.MethodGet, "/auth/config", "", ""); m["google_sign_in"] != true || len(m) != 1 {
 		t.Fatalf("config %v", m)
 	}
 
@@ -336,12 +335,15 @@ func TestZer0WebSignIn(t *testing.T) {
 		t.Errorf("token endpoint 500: %d %v", w.Code, m)
 	}
 
-	// Email/password login is closed (ROUTER0_LEGACY_LOGIN unset), and so is invite registration.
-	if w, m := e.do(http.MethodPost, "/auth/login", "", `{"email":"a@b.c","password":"x"}`); w.Code != 403 || errCode(m) != "legacy_login_disabled" {
-		t.Errorf("legacy login: %d %v", w.Code, m)
-	}
-	if w, m := e.do(http.MethodPost, "/auth/register", "", `{"invite_token":"x","email":"a@b.c","password":"0123456789abc"}`); w.Code != 403 || errCode(m) != "legacy_login_disabled" {
-		t.Errorf("register: %d %v", w.Code, m)
+	// There is no email/password login, registration or invite endpoint.
+	for _, p := range []struct{ path, bearer, body string }{
+		{"/auth/login", "", `{"email":"a@b.c","password":"x"}`},
+		{"/auth/register", "", `{"invite_token":"x","email":"a@b.c","password":"0123456789abc"}`},
+		{"/admin/invites", "", `{"email":"a@b.c"}`},
+	} {
+		if w, _ := e.do(http.MethodPost, p.path, p.bearer, p.body); w.Code != 404 {
+			t.Errorf("POST %s: %d, want 404", p.path, w.Code)
+		}
 	}
 }
 
@@ -351,29 +353,7 @@ func (e *zer0Env) subOf(userID string) string {
 	return s
 }
 
-func TestZer0LegacyLoginSwitch(t *testing.T) {
-	e := newZer0Env(t, true)
-	if _, m := e.do(http.MethodGet, "/auth/config", "", ""); m["google_sign_in"] != true || m["legacy_login"] != true {
-		t.Fatalf("config %v", m)
-	}
-	// Password login still answers normally (401 for bad credentials, not 403).
-	if w, m := e.do(http.MethodPost, "/auth/login", "", `{"email":"nobody@x.y","password":"x"}`); w.Code != 401 || errCode(m) != "invalid_credentials" {
-		t.Fatalf("legacy login: %d %v", w.Code, m)
-	}
-	// A Zer0-created user can never log in with a password.
-	w, m := e.signIn(nil)
-	if w.Code != 200 {
-		t.Fatal(w.Body.String())
-	}
-	email := m["user"].(map[string]any)["email"].(string)
-	for _, pw := range []string{"", "!zer0-sign-in"} {
-		if w, _ := e.do(http.MethodPost, "/auth/login", "", map[string]string{"email": email, "password": pw}); w.Code != 401 {
-			t.Fatalf("password %q: %d", pw, w.Code)
-		}
-	}
-}
-
-func TestZer0Disabled(t *testing.T) {
+func TestZer0NotConfigured(t *testing.T) {
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
 		t.Skip("DATABASE_URL not set")
@@ -387,21 +367,23 @@ func TestZer0Disabled(t *testing.T) {
 	app := Build(Deps{Pool: pool, JWTSecret: testJWTSecret, Zer0: &zer0.Config{}})
 	t.Cleanup(func() { _ = app.Close(context.Background()) })
 	e := &zer0Env{t: t, handler: app.Handler}
-	if _, m := e.do(http.MethodGet, "/auth/config", "", ""); m["google_sign_in"] != false || m["legacy_login"] != true {
+	// Without Zer0 settings (cmd/router refuses to start; Build alone must fail closed):
+	// no sign-in at all.
+	if _, m := e.do(http.MethodGet, "/auth/config", "", ""); m["google_sign_in"] != false {
 		t.Fatalf("config %v", m)
 	}
 	if w, _ := e.do(http.MethodPost, "/auth/zer0/start", "", "{}"); w.Code != 404 {
 		t.Fatalf("start: %d", w.Code)
 	}
-	if w, _ := e.do(http.MethodPost, "/auth/login", "", `{"email":"nobody@x.y","password":"x"}`); w.Code != 401 {
-		t.Fatalf("login must stay open: %d", w.Code)
+	if w, _ := e.do(http.MethodPost, "/auth/login", "", `{"email":"nobody@x.y","password":"x"}`); w.Code != 404 {
+		t.Fatalf("password login must not exist: %d", w.Code)
 	}
 }
 
 // TestZer0MCPRoute drives /mcp through the production route table with the
 // identity gate built from the Zer0 config.
 func TestZer0MCPRoute(t *testing.T) {
-	e := newZer0Env(t, false)
+	e := newZer0Env(t)
 	call := func(identity string) map[string]any {
 		r := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_providers","arguments":{}}}`))
 		r.Header.Set("Authorization", "Bearer mcp-tok")
@@ -422,7 +404,7 @@ func TestZer0MCPRoute(t *testing.T) {
 	if r := call(e.is.Sign(t, c)); r["isError"] != true {
 		t.Fatalf("no role allowed: %v", r)
 	}
-	if r := call(""); r["isError"] == true {
-		t.Fatalf("legacy call (REQUIRE_IDENTITY false) refused: %v", r)
+	if r := call(""); r["isError"] != true || r["content"].([]any)[0].(map[string]any)["text"] != zer0.ReasonMissing {
+		t.Fatalf("call without identity must be refused: %v", r)
 	}
 }

@@ -17,8 +17,8 @@ var (
 	ErrOrgNotFound = errors.New("mapped org not found")
 )
 
-// noPassword is stored as password_hash for users created by Zer0 sign-in: it is
-// not a bcrypt hash, so email/password login can never succeed for them.
+// noPassword is stored as password_hash (NOT NULL) for users created by Zer0
+// sign-in. router0 has no password login; it is not a bcrypt hash either way.
 const noPassword = "!zer0-sign-in"
 
 // Zer0Identity is a verified Zer0 sign-in, already mapped to router0 terms.

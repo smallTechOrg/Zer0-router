@@ -1,5 +1,7 @@
 # Capability: Orgs, Auth & Onboarding
 
+> **Superseded (Zer0-only sign-in).** Email/password login, invite registration, `POST /admin/invites` and the `ADMIN_EMAIL`/`ADMIN_PASSWORD` bootstrap are removed. People sign in with Google via Zer0 and get org roles from Zer0 (see `spec/api.md`, "Sign in with Google via Zer0"). The org model below still holds; the registration and password parts are history.
+
 Phase 1.
 
 ## What It Does

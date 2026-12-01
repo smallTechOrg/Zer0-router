@@ -25,17 +25,13 @@ var (
 
 // Config is the Zer0 configuration read from the environment.
 type Config struct {
-	// Issuer is Zer0's public base URL (ROUTER0_ZER0_ISSUER). Empty = Zer0 off.
+	// Issuer is Zer0's public base URL (ROUTER0_ZER0_ISSUER).
 	Issuer string
 	// ClientID / ClientSecret are router0's OIDC client credentials at Zer0.
 	ClientID     string
 	ClientSecret string
 	// TenantOrgs maps a Zer0 tenant slug to a router0 org UUID (ROUTER0_ZER0_TENANT_ORGS).
 	TenantOrgs map[string]string
-	// RequireIdentity refuses MCP tool calls without a valid X-Zer0-Identity (ROUTER0_REQUIRE_IDENTITY).
-	RequireIdentity bool
-	// LegacyLogin keeps email/password login when web sign-in is on (ROUTER0_LEGACY_LOGIN).
-	LegacyLogin bool
 	// RedirectURL is the exact redirect_uri registered at Zer0: ROUTER0_ZER0_REDIRECT_URL,
 	// else ROUTER0_DASHBOARD_URL + /auth/zer0/callback.
 	RedirectURL string
@@ -45,10 +41,6 @@ type Config struct {
 func (c Config) WebEnabled() bool {
 	return c.Issuer != "" && c.ClientID != "" && c.ClientSecret != "" && c.RedirectURL != ""
 }
-
-// LegacyLoginAllowed reports whether email/password login (and invite registration) is open:
-// always when web sign-in is off, otherwise only with ROUTER0_LEGACY_LOGIN=true.
-func (c Config) LegacyLoginAllowed() bool { return !c.WebEnabled() || c.LegacyLogin }
 
 // OrgForTenant returns the router0 org a Zer0 tenant maps to.
 func (c Config) OrgForTenant(tenant string) (string, bool) {
@@ -68,14 +60,6 @@ func (c Config) SingleTenant() string {
 	return ""
 }
 
-func truthy(v string) bool {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
-}
-
 // ParseTenantOrgs parses `smalltech=<org uuid>[,other=<org uuid>]` (`,`, `;` or
 // whitespace separated).
 func ParseTenantOrgs(s string) (map[string]string, error) {
@@ -92,17 +76,17 @@ func ParseTenantOrgs(s string) (map[string]string, error) {
 	return out, nil
 }
 
-// ConfigFromEnv reads the Zer0 settings. On a malformed setting it returns an
-// error together with a config that has Zer0 switched off but keeps
-// RequireIdentity (so a broken config never opens MCP to unidentified callers).
+// ConfigFromEnv reads the Zer0 settings. Zer0 is router0's only sign-in and every
+// MCP tool call needs a verified X-Zer0-Identity, so all settings are required:
+// ROUTER0_ZER0_ISSUER, ROUTER0_ZER0_CLIENT_ID, ROUTER0_ZER0_CLIENT_SECRET,
+// ROUTER0_ZER0_TENANT_ORGS and ROUTER0_DASHBOARD_URL (or ROUTER0_ZER0_REDIRECT_URL).
+// On a missing or malformed setting it returns an error and an empty config.
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	c := Config{
-		Issuer:          strings.TrimRight(strings.TrimSpace(getenv("ROUTER0_ZER0_ISSUER")), "/"),
-		ClientID:        strings.TrimSpace(getenv("ROUTER0_ZER0_CLIENT_ID")),
-		ClientSecret:    strings.TrimSpace(getenv("ROUTER0_ZER0_CLIENT_SECRET")),
-		RequireIdentity: truthy(getenv("ROUTER0_REQUIRE_IDENTITY")),
-		LegacyLogin:     truthy(getenv("ROUTER0_LEGACY_LOGIN")),
-		RedirectURL:     strings.TrimSpace(getenv("ROUTER0_ZER0_REDIRECT_URL")),
+		Issuer:       strings.TrimRight(strings.TrimSpace(getenv("ROUTER0_ZER0_ISSUER")), "/"),
+		ClientID:     strings.TrimSpace(getenv("ROUTER0_ZER0_CLIENT_ID")),
+		ClientSecret: strings.TrimSpace(getenv("ROUTER0_ZER0_CLIENT_SECRET")),
+		RedirectURL:  strings.TrimSpace(getenv("ROUTER0_ZER0_REDIRECT_URL")),
 	}
 	if c.RedirectURL == "" {
 		if d := strings.TrimRight(strings.TrimSpace(getenv("ROUTER0_DASHBOARD_URL")), "/"); d != "" {
@@ -111,11 +95,38 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	}
 	m, err := ParseTenantOrgs(getenv("ROUTER0_ZER0_TENANT_ORGS"))
 	if err != nil {
-		return Config{RequireIdentity: c.RequireIdentity, LegacyLogin: c.LegacyLogin}, err
+		return Config{}, err
 	}
 	c.TenantOrgs = m
-	if c.Issuer != "" && !strings.HasPrefix(c.Issuer, "https://") && !strings.HasPrefix(c.Issuer, "http://") {
-		return Config{RequireIdentity: c.RequireIdentity, LegacyLogin: c.LegacyLogin}, errors.New("ROUTER0_ZER0_ISSUER must be an http(s) URL")
+	if err := c.Validate(); err != nil {
+		return Config{}, err
 	}
 	return c, nil
+}
+
+// Validate reports the first missing or malformed setting.
+func (c Config) Validate() error {
+	var missing []string
+	if c.Issuer == "" {
+		missing = append(missing, "ROUTER0_ZER0_ISSUER")
+	}
+	if c.ClientID == "" {
+		missing = append(missing, "ROUTER0_ZER0_CLIENT_ID")
+	}
+	if c.ClientSecret == "" {
+		missing = append(missing, "ROUTER0_ZER0_CLIENT_SECRET")
+	}
+	if len(c.TenantOrgs) == 0 {
+		missing = append(missing, "ROUTER0_ZER0_TENANT_ORGS")
+	}
+	if c.RedirectURL == "" {
+		missing = append(missing, "ROUTER0_DASHBOARD_URL (or ROUTER0_ZER0_REDIRECT_URL)")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("zer0: missing required settings: %s", strings.Join(missing, ", "))
+	}
+	if !strings.HasPrefix(c.Issuer, "https://") && !strings.HasPrefix(c.Issuer, "http://") {
+		return errors.New("ROUTER0_ZER0_ISSUER must be an http(s) URL")
+	}
+	return nil
 }

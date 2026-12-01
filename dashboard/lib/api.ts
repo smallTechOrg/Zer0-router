@@ -228,13 +228,6 @@ export interface RequestsResponse { requests: RequestLog[]; next_before?: string
 /** api.md only says "grouped by org (provider, canonical model, key label)". Shape is parsed defensively. */
 export type CostsResponse = Record<string, unknown>;
 
-export interface Invite {
-  token: string;
-  expires_at: string;
-  email?: string;
-  org_id?: string | null;
-  org_role?: string | null;
-}
 export interface AdminUser {
   id: string;
   email: string;
@@ -255,16 +248,7 @@ export interface AdminOrg {
   created_at?: string;
 }
 
-export interface RegisterResponse {
-  user: { id: string; email: string; role: string; status: string; created_at: string };
-  org: { id: string; name: string; role: OrgRole };
-  access_token: string;
-}
-
 // ---------- Auth ----------
-
-export const register = (body: { invite_token: string; email: string; password: string; org_name?: string }) =>
-  request<RegisterResponse>('/go/auth/register', { method: 'POST', body });
 
 export const getMe = (token: string) => request<Me>('/api/me', { token });
 
@@ -348,7 +332,5 @@ export const getCosts = (token: string) => request<CostsResponse>('/api/costs', 
 
 // ---------- Admin (platform) ----------
 
-export const createInvite = (token: string, body: { email?: string; org_id?: string; org_role?: 'admin' | 'member' }) =>
-  request<Invite>('/admin/invites', { method: 'POST', token, body });
 export const listAdminUsers = (token: string) => request<{ users: AdminUser[] }>('/admin/users', { token });
 export const listAdminOrgs = (token: string) => request<{ orgs: AdminOrg[] }>('/admin/orgs', { token });

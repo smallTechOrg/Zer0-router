@@ -18,7 +18,7 @@ async function refreshAccessToken(refreshToken: string) {
   }
 }
 
-// Maps a gateway login response (/auth/login or /auth/zer0/exchange) to the NextAuth user.
+// Maps the gateway's sign-in response (/auth/zer0/exchange) to the NextAuth user.
 function sessionUser(data: any) {
   return {
     id: data.user.id,
@@ -34,28 +34,7 @@ function sessionUser(data: any) {
 
 export const authOptions: NextAuthOptions = {
   providers: [
-    CredentialsProvider({
-      name: 'Credentials',
-      credentials: {
-        email: { label: 'Email', type: 'email' },
-        password: { label: 'Password', type: 'password' },
-      },
-      async authorize(credentials) {
-        if (!credentials?.email || !credentials?.password) return null;
-        try {
-          const res = await fetch(`${ROUTER_BASE}/auth/login`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: credentials.email, password: credentials.password }),
-          });
-          if (!res.ok) return null;
-          return sessionUser(await res.json());
-        } catch {
-          return null;
-        }
-      },
-    }),
-    // Sign in with Google via Zer0: the callback page passes code, state and the sealed flow;
+    // Sign in with Google via Zer0 (the only sign-in): the callback page passes code, state and the sealed flow;
     // the gateway redeems the code and returns router0's own session (lib/identity.ts).
     CredentialsProvider({
       id: IDENTITY_PROVIDER_ID,

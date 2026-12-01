@@ -12,15 +12,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"golang.org/x/crypto/bcrypt"
 
 	"github.com/zer0-router/zer0/internal/db"
 	"github.com/zer0-router/zer0/internal/metadata"
-	"github.com/zer0-router/zer0/internal/orgs"
 	"github.com/zer0-router/zer0/internal/providers"
 	"github.com/zer0-router/zer0/internal/server"
+	"github.com/zer0-router/zer0/internal/zer0"
 )
 
 func main() {
@@ -37,6 +35,14 @@ func main() {
 	jwtSecret := mustEnv("JWT_SECRET")
 	if len(os.Getenv("AES_KEY")) != 64 {
 		slog.Error("AES_KEY must be 64 hex chars (openssl rand -hex 32)")
+		os.Exit(1)
+	}
+
+	// Zer0 is the only dashboard sign-in and every MCP tool call needs a verified
+	// X-Zer0-Identity, so the service refuses to start without the Zer0 settings.
+	zcfg, err := zer0.ConfigFromEnv(os.Getenv)
+	if err != nil {
+		slog.Error("zer0: required settings missing or invalid", "error", err)
 		os.Exit(1)
 	}
 
@@ -67,10 +73,8 @@ func main() {
 	slog.Info("migrations: up to date")
 	slog.Info("providers: registered", "providers", providers.ValidProviders())
 
-	bootstrapAdmin(ctx, pool)
-
 	// ── Gateway ──────────────────────────────────────────────────────────────
-	app := server.Build(server.Deps{Pool: pool, JWTSecret: jwtSecret})
+	app := server.Build(server.Deps{Pool: pool, JWTSecret: jwtSecret, Zer0: &zcfg})
 
 	// Background jobs: catalog refresh (startup pass for never-refreshed pairs,
 	// then periodic) and hourly sweep of expired key-state rows.
@@ -145,74 +149,6 @@ func mustEnv(key string) string {
 		os.Exit(1)
 	}
 	return v
-}
-
-// bootstrapAdmin creates the platform admin (ADMIN_EMAIL / ADMIN_PASSWORD) when
-// none exists, and makes sure every platform admin belongs to an org (created
-// as owner) so the dashboard works for them.
-func bootstrapAdmin(ctx context.Context, pool *pgxpool.Pool) {
-	email := os.Getenv("ADMIN_EMAIL")
-	password := os.Getenv("ADMIN_PASSWORD")
-	if email == "" || password == "" {
-		slog.Warn("admin bootstrap: ADMIN_EMAIL or ADMIN_PASSWORD not set, skipping")
-		return
-	}
-	var count int
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE role = 'admin'`).Scan(&count); err != nil {
-		slog.Error("admin bootstrap: query failed", "error", err)
-		return
-	}
-	if count == 0 {
-		hash, err := bcrypt.GenerateFromPassword([]byte(password), 12)
-		if err != nil {
-			slog.Error("admin bootstrap: failed to hash password", "error", err)
-			return
-		}
-		_, err = pool.Exec(ctx,
-			`INSERT INTO users (email, password_hash, role, status)
-			 VALUES ($1, $2, 'admin', 'active')
-			 ON CONFLICT (email) DO UPDATE SET role = 'admin', password_hash = $2`,
-			email, string(hash))
-		if err != nil {
-			slog.Error("admin bootstrap: failed to upsert admin", "error", err)
-			return
-		}
-		slog.Info("admin bootstrap: admin user ready", "email", email)
-	} else {
-		slog.Info("admin bootstrap: admin user already exists")
-	}
-	ensureAdminOrgs(ctx, pool)
-}
-
-// ensureAdminOrgs gives every platform admin without an org a personal org.
-func ensureAdminOrgs(ctx context.Context, pool *pgxpool.Pool) {
-	rows, err := pool.Query(ctx,
-		`SELECT u.id::text, u.email FROM users u
-		  WHERE u.role = 'admin' AND NOT EXISTS (SELECT 1 FROM org_members m WHERE m.user_id = u.id)`)
-	if err != nil {
-		slog.Error("admin bootstrap: list admins failed", "error", err)
-		return
-	}
-	type adm struct{ id, email string }
-	var todo []adm
-	for rows.Next() {
-		var a adm
-		if rows.Scan(&a.id, &a.email) == nil {
-			todo = append(todo, a)
-		}
-	}
-	rows.Close()
-	for _, a := range todo {
-		err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-			_, err := orgs.CreateWithOwner(ctx, tx, a.email, a.id)
-			return err
-		})
-		if err != nil {
-			slog.Error("admin bootstrap: create org failed", "email", a.email, "error", err)
-			continue
-		}
-		slog.Info("admin bootstrap: org created", "email", a.email)
-	}
 }
 
 // reconcileSpend rebuilds this month's per-key spend counters from the request log.

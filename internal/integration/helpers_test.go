@@ -18,10 +18,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zer0-router/zer0/internal/auth"
 	"github.com/zer0-router/zer0/internal/db"
+	"github.com/zer0-router/zer0/internal/orgs"
 	"github.com/zer0-router/zer0/internal/server"
 	"github.com/zer0-router/zer0/internal/testutil/mockprovider"
 )
@@ -278,51 +280,47 @@ type tenant struct {
 	jwt    string
 }
 
-// invite creates an invite through the admin API. orgID "" = new org for the invitee.
-func (e *env) invite(email, orgID, orgRole string) string {
+// addUser inserts a user (as Zer0 sign-in would: no password) into orgID with
+// orgRole, or into a new org of its own (as owner) when orgID is "", and returns
+// it with a dashboard JWT. orgName names the new org (default: the email).
+func (e *env) addUser(email, orgID, orgRole, orgName string) *tenant {
 	e.t.Helper()
-	body := J{"email": email}
-	if orgID != "" {
-		body["org_id"] = orgID
-		body["org_role"] = orgRole
+	ctx := context.Background()
+	tn := &tenant{e: e, email: email, orgID: orgID}
+	err := pgx.BeginFunc(ctx, e.pool, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `INSERT INTO users (email, password_hash, role, status) VALUES ($1,'!zer0-sign-in','user','active') RETURNING id::text`, email).Scan(&tn.userID); err != nil {
+			return err
+		}
+		if orgID == "" {
+			if orgName == "" {
+				orgName = email
+			}
+			id, err := orgs.CreateWithOwner(ctx, tx, orgName, tn.userID)
+			tn.orgID = id
+			return err
+		}
+		return orgs.AddMember(ctx, tx, orgID, tn.userID, orgRole)
+	})
+	if err != nil {
+		e.t.Fatalf("add user: %v", err)
 	}
-	r := e.do("POST", "/admin/invites", e.admin, body, nil)
-	if r.status != 201 {
-		e.t.Fatalf("create invite: %s", r)
+	if tn.jwt, err = auth.IssueAccessToken(e.secret, tn.userID, email, "user", tn.orgID); err != nil {
+		e.t.Fatal(err)
 	}
-	return str(r.json()["token"])
+	return tn
 }
 
-func (e *env) register(email, password, orgName, inviteToken string) resp {
-	body := J{"invite_token": inviteToken, "email": email, "password": password}
-	if orgName != "" {
-		body["org_name"] = orgName
-	}
-	return e.do("POST", "/auth/register", "", body, nil)
-}
-
-func (e *env) tenantFromRegister(r resp) *tenant {
-	e.t.Helper()
-	if r.status != 201 {
-		e.t.Fatalf("register: %s", r)
-	}
-	j := r.json()
-	return &tenant{e: e, email: str(dig(j, "user", "email")), userID: str(dig(j, "user", "id")),
-		orgID: str(dig(j, "org", "id")), jwt: str(j["access_token"])}
-}
-
-// newTenant registers a fresh owner with a new org.
+// newTenant creates a fresh owner with a new org.
 func (e *env) newTenant(name string) *tenant {
 	e.t.Helper()
 	email := uniq(name) + "@example.test"
-	return e.tenantFromRegister(e.register(email, "correct-horse-battery", "Org "+email, e.invite(email, "", "")))
+	return e.addUser(email, "", "", "Org "+email)
 }
 
-// newMember registers a member into tn's org.
+// newMember adds a member (read only) to tn's org.
 func (tn *tenant) newMember() *tenant {
 	tn.e.t.Helper()
-	email := uniq("member") + "@example.test"
-	return tn.e.tenantFromRegister(tn.e.register(email, "correct-horse-battery", "", tn.e.invite(email, tn.orgID, "member")))
+	return tn.e.addUser(uniq("member")+"@example.test", tn.orgID, "member", "")
 }
 
 func (tn *tenant) api(method, path string, body any) resp {

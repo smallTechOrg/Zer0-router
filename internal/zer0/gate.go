@@ -21,14 +21,13 @@ const (
 type Decision struct {
 	Allowed bool
 	Reason  string // refusal text when !Allowed
-	Legacy  bool   // allowed without identity (rollout switch off, no header)
 	Sub     string
 	Tenant  string
 	Roles   []string
 }
 
-// Gate enforces contract A for router0's MCP endpoint. A nil *Gate behaves as
-// "Zer0 not configured, identity not required".
+// Gate enforces contract A for router0's MCP endpoint: every tool call needs a
+// valid X-Zer0-Identity. A nil *Gate (or one without a Provider) refuses every call.
 type Gate struct {
 	Provider *Provider // nil = issuer not configured
 	Config   Config
@@ -42,21 +41,14 @@ type Gate struct {
 func (g *Gate) Check(ctx context.Context, header, tool, minRole string) Decision {
 	d := g.check(ctx, strings.TrimSpace(header), minRole)
 	decision := "allow"
-	switch {
-	case d.Legacy:
-		decision = "allow_no_identity"
-	case !d.Allowed:
+	if !d.Allowed {
 		decision = "deny"
 	}
 	attrs := []any{"tool", tool, "decision", decision, "sub", d.Sub, "tenant", d.Tenant}
 	if !d.Allowed {
 		attrs = append(attrs, "reason", d.Reason)
 	}
-	if d.Legacy {
-		slog.Info("mcp: no identity", attrs...)
-	} else {
-		slog.Info("mcp: identity decision", attrs...)
-	}
+	slog.Info("mcp: identity decision", attrs...)
 	return d
 }
 
@@ -68,10 +60,7 @@ func (g *Gate) check(ctx context.Context, header, minRole string) Decision {
 		cfg, prov, orgID = g.Config, g.Provider, g.OrgID
 	}
 	if header == "" {
-		if cfg.RequireIdentity {
-			return Decision{Reason: ReasonMissing}
-		}
-		return Decision{Allowed: true, Legacy: true}
+		return Decision{Reason: ReasonMissing}
 	}
 	if prov == nil {
 		return Decision{Reason: ReasonNotConfigured}

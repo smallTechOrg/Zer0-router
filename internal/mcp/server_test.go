@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zer0-router/zer0/internal/zer0"
 )
 
 type fakeStore struct {
@@ -80,8 +82,16 @@ const org = "11111111-1111-1111-1111-111111111111"
 
 const dash = "https://dash.example.com"
 
+// allowAll stands in for the Zer0 identity gate (tested in identity_test.go):
+// every tool call carries a valid identity.
+type allowAll struct{}
+
+func (allowAll) Check(context.Context, string, string, string) zer0.Decision {
+	return zer0.Decision{Allowed: true}
+}
+
 func newSrv(st *fakeStore) *Server {
-	return New(Config{Tokens: []string{"tok-a", "tok-b"}, OrgID: org, DashboardURL: dash + "/"}, st)
+	return New(Config{Tokens: []string{"tok-a", "tok-b"}, OrgID: org, DashboardURL: dash + "/", Identity: allowAll{}}, st)
 }
 
 // fixedNow pins the tools' clock for a test.
@@ -389,7 +399,7 @@ func TestDashboardLinks(t *testing.T) {
 	}
 	// unset or unusable dashboard URL: no url field at all
 	for _, bad := range []string{"", "dash.example.com", "javascript:alert(1)", "ftp://x", "https://x/?a=b"} {
-		s := New(Config{Tokens: []string{"tok-a"}, OrgID: org, DashboardURL: bad}, &fakeStore{})
+		s := New(Config{Tokens: []string{"tok-a"}, OrgID: org, DashboardURL: bad, Identity: allowAll{}}, &fakeStore{})
 		for name := range want {
 			got := sc(t, s, name, `{"group_by":"token"}`)
 			if _, ok := got["url"]; ok {

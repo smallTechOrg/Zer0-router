@@ -21,8 +21,6 @@ export const metadata: Metadata = {
 
 const btnPrimary =
   'inline-flex items-center justify-center rounded-lg bg-indigo-600 px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-300 focus:ring-offset-2 focus:ring-offset-neutral-950';
-const btnSecondary =
-  'inline-flex items-center justify-center rounded-lg border border-neutral-700 px-5 py-3 text-sm font-semibold text-neutral-100 transition-colors hover:border-neutral-500 hover:bg-neutral-900 focus:outline-none focus:ring-2 focus:ring-indigo-300 focus:ring-offset-2 focus:ring-offset-neutral-950';
 
 const providers = ['Anthropic', 'OpenRouter', 'Groq', 'Google Gemini', 'Mesh API'];
 
@@ -168,7 +166,6 @@ export default function LandingPage() {
             </p>
             <div className="mt-9 flex flex-col gap-3 sm:flex-row">
               <Link href="/auth/login" className={btnPrimary}>Sign in to the dashboard</Link>
-              <Link href="/auth/register" className={btnSecondary}>Register with an invite</Link>
             </div>
 
             <div className="mt-14">
@@ -271,11 +268,10 @@ export default function LandingPage() {
               Stop wiring up providers. Start shipping.
             </h2>
             <p className="mx-auto mt-4 max-w-xl text-neutral-400">
-              router0 is invite-only for now. If you have an invite, create your organization and your first token in a couple of minutes.
+              router0 is invite-only for now. If you have access, sign in with Google and create your first token in a couple of minutes.
             </p>
             <div className="mt-8 flex flex-col justify-center gap-3 sm:flex-row">
-              <Link href="/auth/register" className={btnPrimary}>Register with an invite</Link>
-              <Link href="/auth/login" className={btnSecondary}>Sign in</Link>
+              <Link href="/auth/login" className={btnPrimary}>Sign in with Google</Link>
             </div>
           </div>
         </section>

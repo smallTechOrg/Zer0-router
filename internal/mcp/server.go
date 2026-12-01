@@ -8,6 +8,7 @@
 package mcp
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -36,9 +37,14 @@ type Config struct {
 	// When set, every tool result carries an absolute `url` to the matching page.
 	DashboardURL string
 	// Identity checks the X-Zer0-Identity header on tool calls (Zer0 identity
-	// contract A). nil = Zer0 not configured: calls without the header behave as
-	// before, calls with one are refused (they cannot be verified).
-	Identity *zer0.Gate
+	// contract A). Every tool call needs a valid identity; nil refuses them all.
+	// Production uses *zer0.Gate.
+	Identity IdentityChecker
+}
+
+// IdentityChecker decides whether one tool call may run (implemented by *zer0.Gate).
+type IdentityChecker interface {
+	Check(ctx context.Context, header, tool, minRole string) zer0.Decision
 }
 
 // ConfigFromEnv reads ROUTER0_MCP_TOKEN (comma-separated), ROUTER0_MCP_ORG and the
@@ -206,7 +212,11 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request, req rpcRequest) {
 	}
 	// Every tool is read-only, so each needs at least the Zer0 role viewer.
 	// A refusal is a tool result (isError), not a JSON-RPC error.
-	if d := s.cfg.Identity.Check(r.Context(), r.Header.Get(zer0.HeaderName), t.Name, zer0.RoleViewer); !d.Allowed {
+	identity := s.cfg.Identity
+	if identity == nil {
+		identity = (*zer0.Gate)(nil) // refuses every call
+	}
+	if d := identity.Check(r.Context(), r.Header.Get(zer0.HeaderName), t.Name, zer0.RoleViewer); !d.Allowed {
 		s.result(w, req.ID, map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": d.Reason}}})
 		return
 	}

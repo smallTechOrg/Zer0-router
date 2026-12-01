@@ -86,13 +86,6 @@ func (r *Repository) GetForUser(ctx context.Context, userID string) (*Org, error
 	return &o, nil
 }
 
-// Exists reports whether an org with the id exists.
-func (r *Repository) Exists(ctx context.Context, orgID string) (bool, error) {
-	var ok bool
-	err := r.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM orgs WHERE id = $1)`, orgID).Scan(&ok)
-	return ok, err
-}
-
 // CreateWithOwner inserts an org and makes userID its owner, inside tx.
 func CreateWithOwner(ctx context.Context, tx pgx.Tx, name, userID string) (orgID string, err error) {
 	if err = tx.QueryRow(ctx, `INSERT INTO orgs (name) VALUES ($1) RETURNING id::text`, name).Scan(&orgID); err != nil {

@@ -18,19 +18,21 @@ gcloud auth login          # as a project owner
 gh auth status             # needs admin on the repo (sets repository variables)
 
 # External/any reachable Postgres:
-PROJECT_ID=<project> ADMIN_EMAIL=<you@example.com> \
+PROJECT_ID=<project> ZER0_ISSUER=https://zer0.smalltech.in ZER0_TENANT_ORGS=smalltech=<org uuid> \
+ZER0_CLIENT_SECRET=<from Zer0> \
 DATABASE_URL='postgres://user:pass@host:5432/router0?sslmode=require' \
 ./deploy/gcp-bootstrap.sh
 
 # ...or an existing Cloud SQL (Postgres) instance in the project:
-PROJECT_ID=<project> ADMIN_EMAIL=<you@example.com> \
+PROJECT_ID=<project> ZER0_ISSUER=https://zer0.smalltech.in ZER0_TENANT_ORGS=smalltech=<org uuid> \
+ZER0_CLIENT_SECRET=<from Zer0> \
 CLOUDSQL_INSTANCE=<project>:us-central1:<instance> ./deploy/gcp-bootstrap.sh
 ```
 
 The script is idempotent. It enables APIs, creates the Artifact Registry repo,
 the deploy/runtime service accounts, the Secret Manager secrets (`router0-aes-key`,
-`router0-jwt-secret`, `router0-nextauth-secret`, `router0-admin-password`,
-`router0-database-url`, `router0-mcp-token`, and `router0-zer0-client-secret` when `ZER0_CLIENT_SECRET` is given), the GitHub OIDC trust, and sets the repository variables
+`router0-jwt-secret`, `router0-nextauth-secret`, `router0-database-url`,
+`router0-mcp-token` and `router0-zer0-client-secret`), the GitHub OIDC trust, and sets the repository variables
 the workflow reads. Existing secrets are never overwritten: **do not rotate
 `router0-aes-key`** unless you are happy to lose every stored provider key
 (they are AES-GCM encrypted with it).
@@ -39,8 +41,8 @@ the workflow reads. Existing secrets are never overwritten: **do not rotate
 
 Merge to `main` (or run **Actions → Deploy → Run workflow**). The workflow builds
 both images, deploys the gateway (migrations run on startup), smoke-tests
-`/health`, then builds the dashboard with the gateway URL baked in (Next bakes
-proxy rewrites at build time), deploys it, smoke-tests `/auth/login`, and prints
+`/health` and checks `/auth/config` reports Sign in with Google, then builds the dashboard with the gateway URL baked in (Next bakes
+proxy rewrites at build time), deploys it, smoke-tests its sign-in page `/auth/login`, and prints
 both URLs in the run summary.
 
 ## Runtime choices (and why)
@@ -67,29 +69,31 @@ both URLs in the run summary.
   The gateway's public URL is `ROUTER0_GATEWAY_URL` (unset = `https://api.router0.smalltech.in`). Both services are
   deployed with `--no-default-url`: there is no `run.app` URL, only the domains.
 
-- **Zer0 identity (optional).** Off unless repo variable `ROUTER0_ZER0_ISSUER` is set, so the deploy works without it.
+- **Zer0 identity (required).** "Sign in with Google" via Zer0 is the only dashboard sign-in (no
+  email/password login, registration or invites), and every `/mcp` tool call needs a valid `X-Zer0-Identity`.
+  The gateway refuses to start without the Zer0 settings, and the deploy fails early without the repo variables.
   1. Register router0 at Zer0 as OIDC client `router0` with redirect URI
      `<dashboard URL>/auth/zer0/callback`: the `ROUTER0_DASHBOARD_URL` repo variable plus that path
      (default `https://router0.smalltech.in/auth/zer0/callback`).
-  2. Store the client secret Zer0 issues **before** setting the issuer variable (the deploy mounts it as
-     `ROUTER0_ZER0_CLIENT_SECRET`): rerun the bootstrap with `ZER0_CLIENT_SECRET=...` (plus optional
-     `ZER0_ISSUER`, `ZER0_CLIENT_ID`, `ZER0_TENANT_ORGS`, which it sets as repo variables), or
+  2. Store the client secret Zer0 issues as Secret Manager secret `router0-zer0-client-secret` (mounted as
+     `ROUTER0_ZER0_CLIENT_SECRET`): the bootstrap does it with `ZER0_CLIENT_SECRET=...`, or
      `printf %s "$SECRET" | gcloud secrets create router0-zer0-client-secret --data-file=-` and grant the runtime SA
      `roles/secretmanager.secretAccessor` on it.
-  3. Repo variables (non-secret): `ROUTER0_ZER0_ISSUER` (Zer0's public URL), `ROUTER0_ZER0_CLIENT_ID` (default
-     `router0`), `ROUTER0_ZER0_TENANT_ORGS` (`smalltech=<org uuid>`; for MCP it must map to `ROUTER0_MCP_ORG`),
-     optional `ROUTER0_REQUIRE_IDENTITY` (`true` refuses `/mcp` calls without `X-Zer0-Identity`) and
-     `ROUTER0_LEGACY_LOGIN` (`true` keeps email/password login as a break-glass path).
-  With the issuer set, the dashboard login is "Sign in with Google" via Zer0, and email/password login is
-  closed unless `ROUTER0_LEGACY_LOGIN=true`. Make sure the people who need access (including the platform
-  admin, if it should keep signing in) have a router0 role in Zer0. A user who already belongs to another
-  org (e.g. their own, from before Zer0) signs in to that org with the role they hold there; everyone else
-  joins the mapped org with the role from Zer0.
+  3. Repo variables (non-secret, set by the bootstrap): `ROUTER0_ZER0_ISSUER` (Zer0's public URL),
+     `ROUTER0_ZER0_CLIENT_ID` (default `router0`), `ROUTER0_ZER0_TENANT_ORGS` (`smalltech=<org uuid>`; the org must
+     exist, and for MCP it must map to `ROUTER0_MCP_ORG`).
+  People get access through their router0 role in Zer0. A user who already belongs to another org (e.g. their
+  own, from before Zer0) signs in to that org with the role they hold there; everyone else joins the mapped org
+  with the role from Zer0.
 
 ## First login
 
-Log in to the dashboard with `ROUTER0_ADMIN_EMAIL` and the generated admin
-password (printed once by the bootstrap script; also in Secret Manager as
-`router0-admin-password`). Then add provider keys (Provider Keys page), create a
+On a fresh database, create the org your tenant maps to first
+(`INSERT INTO orgs (name) VALUES ('smalltech') RETURNING id;`, then use that id in
+`ROUTER0_ZER0_TENANT_ORGS`). Sign in to the dashboard with Google. Platform admin
+(the Admin page) is `users.role = 'admin'`; after someone's first sign-in, grant it
+with `UPDATE users SET role = 'admin' WHERE email = '<email>';`. Existing users and
+admins are kept and linked by verified email on their first Google sign-in. Then
+add provider keys (Provider Keys page), create a
 service token (Tokens page), and use it as the API key with base URL
 `<gateway-url>/v1`.

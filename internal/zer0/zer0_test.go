@@ -138,7 +138,7 @@ func TestGate(t *testing.T) {
 		return is.Sign(t, c)
 	}
 
-	if d := gate.Check(ctx, tok(nil), "get_usage", zer0.RoleViewer); !d.Allowed || d.Legacy || d.Sub != "u_test" {
+	if d := gate.Check(ctx, tok(nil), "get_usage", zer0.RoleViewer); !d.Allowed || d.Sub != "u_test" {
 		t.Fatalf("viewer read: %+v", d)
 	}
 	// viewer vs editor
@@ -169,24 +169,16 @@ func TestGate(t *testing.T) {
 	if d := gate.Check(ctx, tok(func(c map[string]any) { c["aud"] = "tools0" }), "x", zer0.RoleViewer); d.Allowed || d.Reason != zer0.ReasonInvalid {
 		t.Fatalf("wrong aud: %+v", d)
 	}
-	// header missing, REQUIRE_IDENTITY false -> legacy allowed; true -> refused
-	if d := gate.Check(ctx, "", "x", zer0.RoleViewer); !d.Allowed || !d.Legacy {
-		t.Fatalf("missing, not required: %+v", d)
+	// header missing -> always refused
+	if d := gate.Check(ctx, "", "x", zer0.RoleViewer); d.Allowed || d.Reason != zer0.ReasonMissing {
+		t.Fatalf("missing: %+v", d)
 	}
-	req := *gate
-	req.Config.RequireIdentity = true
-	if d := req.Check(ctx, "", "x", zer0.RoleViewer); d.Allowed || d.Reason != zer0.ReasonMissing {
-		t.Fatalf("missing, required: %+v", d)
-	}
-	if d := req.Check(ctx, tok(nil), "x", zer0.RoleViewer); !d.Allowed {
-		t.Fatalf("valid, required: %+v", d)
-	}
-	// nil gate (Zer0 not configured): no header = legacy; header = refused
+	// nil gate (Zer0 not configured): everything refused
 	var nilGate *zer0.Gate
-	if d := nilGate.Check(ctx, "", "x", zer0.RoleViewer); !d.Allowed {
+	if d := nilGate.Check(ctx, "", "x", zer0.RoleViewer); d.Allowed || d.Reason != zer0.ReasonMissing {
 		t.Fatalf("nil gate, no header: %+v", d)
 	}
-	if d := nilGate.Check(ctx, tok(nil), "x", zer0.RoleViewer); d.Allowed {
+	if d := nilGate.Check(ctx, tok(nil), "x", zer0.RoleViewer); d.Allowed || d.Reason != zer0.ReasonNotConfigured {
 		t.Fatalf("nil gate, header: %+v", d)
 	}
 }
@@ -298,29 +290,46 @@ func TestConfigFromEnv(t *testing.T) {
 	env := map[string]string{
 		"ROUTER0_ZER0_ISSUER": "https://zer0.example/", "ROUTER0_ZER0_CLIENT_ID": "router0", "ROUTER0_ZER0_CLIENT_SECRET": "s",
 		"ROUTER0_ZER0_TENANT_ORGS": "smalltech=" + strings.ToUpper(org), "ROUTER0_DASHBOARD_URL": "https://router0.smalltech.in/",
-		"ROUTER0_REQUIRE_IDENTITY": "true",
 	}
-	c, err := zer0.ConfigFromEnv(func(k string) string { return env[k] })
+	get := func(k string) string { return env[k] }
+	c, err := zer0.ConfigFromEnv(get)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Issuer != "https://zer0.example" || !c.WebEnabled() || c.LegacyLoginAllowed() || !c.RequireIdentity ||
+	if c.Issuer != "https://zer0.example" || !c.WebEnabled() ||
 		c.RedirectURL != "https://router0.smalltech.in/auth/zer0/callback" || c.TenantOrgs["smalltech"] != org || c.SingleTenant() != "smalltech" {
 		t.Fatalf("%+v", c)
 	}
-	env["ROUTER0_LEGACY_LOGIN"] = "true"
 	env["ROUTER0_ZER0_REDIRECT_URL"] = "https://x/cb"
-	c, _ = zer0.ConfigFromEnv(func(k string) string { return env[k] })
-	if !c.LegacyLoginAllowed() || c.RedirectURL != "https://x/cb" {
+	if c, _ = zer0.ConfigFromEnv(get); c.RedirectURL != "https://x/cb" {
 		t.Fatalf("%+v", c)
 	}
+	// Every setting is required: a missing one is an error naming it, with an empty config.
+	for _, k := range []string{"ROUTER0_ZER0_ISSUER", "ROUTER0_ZER0_CLIENT_ID", "ROUTER0_ZER0_CLIENT_SECRET", "ROUTER0_ZER0_TENANT_ORGS"} {
+		v := env[k]
+		delete(env, k)
+		c, err := zer0.ConfigFromEnv(get)
+		if err == nil || !strings.Contains(err.Error(), k) || c.Issuer != "" || c.WebEnabled() {
+			t.Fatalf("without %s: %v %+v", k, err, c)
+		}
+		env[k] = v
+	}
+	delete(env, "ROUTER0_ZER0_REDIRECT_URL")
+	delete(env, "ROUTER0_DASHBOARD_URL")
+	if _, err := zer0.ConfigFromEnv(get); err == nil || !strings.Contains(err.Error(), "ROUTER0_DASHBOARD_URL") {
+		t.Fatalf("without redirect: %v", err)
+	}
+	env["ROUTER0_DASHBOARD_URL"] = "https://router0.smalltech.in"
+	env["ROUTER0_ZER0_ISSUER"] = "zer0.example"
+	if _, err := zer0.ConfigFromEnv(get); err == nil {
+		t.Fatal("issuer without scheme accepted")
+	}
+	env["ROUTER0_ZER0_ISSUER"] = "https://zer0.example"
 	env["ROUTER0_ZER0_TENANT_ORGS"] = "smalltech=not-a-uuid"
-	c, err = zer0.ConfigFromEnv(func(k string) string { return env[k] })
-	if err == nil || c.Issuer != "" || !c.RequireIdentity {
+	if c, err := zer0.ConfigFromEnv(get); err == nil || c.Issuer != "" {
 		t.Fatalf("bad tenant map: %v %+v", err, c)
 	}
-	off, err := zer0.ConfigFromEnv(func(string) string { return "" })
-	if err != nil || off.WebEnabled() || !off.LegacyLoginAllowed() || off.RequireIdentity {
-		t.Fatalf("unset: %v %+v", err, off)
+	if _, err := zer0.ConfigFromEnv(func(string) string { return "" }); err == nil {
+		t.Fatal("unset config accepted")
 	}
 }

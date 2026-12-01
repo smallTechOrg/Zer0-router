@@ -78,7 +78,7 @@ The stack is kept (binding user decision: extend, do not rewrite), with one remo
 | Gateway | **Go 1.22** (`github.com/zer0-router/zer0` module) | Already built; goroutines and `net/http` streaming suit an SSE proxy; one static binary. |
 | HTTP router | **chi v5** | Already used; composable per-route middleware (service token vs JWT vs admin). |
 | Dashboard | **Next.js 14 App Router + TypeScript + Tailwind 3**, `pnpm` | Already built; SSR pages and NextAuth in one app. |
-| Dashboard auth | **NextAuth v4 Credentials** → Go `/auth/login` JWT | Already built; session holds the Go-issued JWT. |
+| Dashboard auth | **NextAuth v4 Credentials** → Sign in with Google via Zer0 (`/auth/zer0/exchange`) → Go-issued JWT | The only sign-in; session holds the Go-issued JWT. |
 | Gateway auth (humans) | **JWT HS256** (`golang-jwt/jwt/v5`) | Already built; gains an `org_id` claim. |
 | Gateway auth (services) | **Service tokens, SHA-256 hashed**, process-local TTL cache | Tokens are 32 random base58 chars (~187 bits), so a fast hash is safe and avoids bcrypt's ~250 ms per request. Legacy bcrypt `zer0:sk-` keys are still verified (see data.md). |
 | Database | **PostgreSQL 14+** via **pgx v5**, raw SQL, no ORM. Dev/test: the developer's local Homebrew `postgresql@14` on `127.0.0.1:5432` | Already used; the **only** shared store. Relational integrity for org → keys → catalog → logs; also holds key cooldown state (`provider_key_state`). All migrations use only PG ≤ 14 features (checked: no `MERGE`, no `NULLS NOT DISTINCT`, no SQL/JSON constructors; `gen_random_uuid()` is core since PG 13). |

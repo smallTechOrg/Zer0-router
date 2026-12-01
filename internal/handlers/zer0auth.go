@@ -22,7 +22,7 @@ import (
 // where the gateway checks state, redeems the code server-side with the client
 // secret, verifies the ID token (signature, iss, aud, exp/iat, nonce), maps
 // tenant -> org and Zer0 role -> org role, finds or creates the user, and returns
-// router0's own session exactly like POST /auth/login.
+// router0's own session (access token + refresh cookie).
 type Zer0AuthHandler struct {
 	pool *pgxpool.Pool
 	auth *AuthHandler
@@ -38,11 +38,10 @@ func NewZer0AuthHandler(pool *pgxpool.Pool, authH *AuthHandler, cfg zer0.Config,
 
 func (h *Zer0AuthHandler) enabled() bool { return h.prov != nil && h.cfg.WebEnabled() }
 
-// Config is GET /auth/config: which sign-in methods the login page offers.
+// Config is GET /auth/config: whether the login page can offer "Sign in with Google".
 func (h *Zer0AuthHandler) Config(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"google_sign_in": h.enabled(),
-		"legacy_login":   !h.enabled() || h.cfg.LegacyLogin,
 	})
 }
 
@@ -73,7 +72,8 @@ type zer0ExchangeReq struct {
 	Flow  string `json:"flow"`
 }
 
-// Exchange is POST /auth/zer0/exchange {code, state, flow}: same response as /auth/login.
+// Exchange is POST /auth/zer0/exchange {code, state, flow}: router0's session
+// {access_token, refresh_token, user, org}.
 func (h *Zer0AuthHandler) Exchange(w http.ResponseWriter, r *http.Request) {
 	if !h.enabled() {
 		writeError(w, http.StatusNotFound, "not_found", "zer0_disabled", "Sign in with Google is not configured")

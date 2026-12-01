@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"regexp"
 	"sync"
 	"time"
 
@@ -25,73 +24,6 @@ type AdminHandler struct {
 
 func NewAdminHandler(pg *pgxpool.Pool, registry *models.Registry, discovery *models.DiscoveryJob) *AdminHandler {
 	return &AdminHandler{pgPool: pg, orgs: orgs.NewRepository(pg), registry: registry, discovery: discovery}
-}
-
-var adminUUIDRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-
-// CreateInvite: POST /admin/invites. Optional org_id (+ org_role admin|member) invites into
-// an existing org; without org_id the invitee gets a new org of their own.
-func (h *AdminHandler) CreateInvite(w http.ResponseWriter, r *http.Request) {
-	adminID := auth.UserIDFromCtx(r.Context())
-	var req struct {
-		Email   string `json:"email"`
-		OrgID   string `json:"org_id"`
-		OrgRole string `json:"org_role"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Email == "" {
-		writeError(w, http.StatusBadRequest, "validation_error", "invalid_request", "email is required")
-		return
-	}
-	if req.OrgID == "" && req.OrgRole != "" {
-		writeError(w, http.StatusUnprocessableEntity, "validation_error", "org_role_without_org", "org_role requires org_id")
-		return
-	}
-	if req.OrgRole != "" && req.OrgRole != orgs.RoleAdmin && req.OrgRole != orgs.RoleMember {
-		writeError(w, http.StatusUnprocessableEntity, "validation_error", "invalid_org_role", "org_role must be admin or member")
-		return
-	}
-	if req.OrgID != "" {
-		if !adminUUIDRe.MatchString(req.OrgID) {
-			writeError(w, http.StatusUnprocessableEntity, "validation_error", "invalid_org_id", "org_id must be a UUID")
-			return
-		}
-		ok, err := h.orgs.Exists(r.Context(), req.OrgID)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal_error", "db_error", "Failed to look up org")
-			return
-		}
-		if !ok {
-			writeError(w, http.StatusNotFound, "not_found", "org_not_found", "Org not found")
-			return
-		}
-		if req.OrgRole == "" {
-			req.OrgRole = orgs.RoleMember
-		}
-	}
-
-	var token string
-	var expiresAt time.Time
-	err := h.pgPool.QueryRow(r.Context(),
-		`INSERT INTO invites (email, token, created_by, invited_by, expires_at, org_id, org_role)
-		 VALUES ($1, gen_random_uuid()::text, $2, $2, NOW() + INTERVAL '7 days', NULLIF($3, '')::uuid, NULLIF($4, ''))
-		 RETURNING token, expires_at`,
-		req.Email, adminID, req.OrgID, req.OrgRole,
-	).Scan(&token, &expiresAt)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "db_error", "Failed to create invite")
-		return
-	}
-
-	resp := map[string]interface{}{
-		"token":      token,
-		"email":      req.Email,
-		"expires_at": expiresAt.Format(time.RFC3339),
-	}
-	if req.OrgID != "" {
-		resp["org_id"] = req.OrgID
-		resp["org_role"] = req.OrgRole
-	}
-	writeJSON(w, http.StatusCreated, resp)
 }
 
 // ListOrgs: GET /admin/orgs. Orgs with member, live-token and active-key counts.
