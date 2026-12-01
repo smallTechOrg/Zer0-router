@@ -24,6 +24,9 @@ type Decision struct {
 	Sub     string
 	Tenant  string
 	Roles   []string
+	Email   string // from the identity; never logged by the gate
+	// SlackUserID is the identity's slack_user_id claim ("" when absent).
+	SlackUserID string
 }
 
 // Gate enforces contract A for router0's MCP endpoint: every tool call needs a
@@ -70,7 +73,7 @@ func (g *Gate) check(ctx context.Context, header, minRole string) Decision {
 		slog.Warn("mcp: identity token rejected", "error", err.Error())
 		return Decision{Reason: ReasonInvalid}
 	}
-	d := Decision{Sub: c.Subject, Tenant: c.Tenant, Roles: c.Roles}
+	d := Decision{Sub: c.Subject, Tenant: c.Tenant, Roles: c.Roles, Email: c.Email, SlackUserID: c.SlackUserID}
 	org, ok := cfg.OrgForTenant(c.Tenant)
 	if !ok || !strings.EqualFold(org, orgID) {
 		d.Reason = "router0 is not set up for tenant " + c.Tenant + ". Ask a Zer0 admin."

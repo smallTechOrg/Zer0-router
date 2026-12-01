@@ -1,10 +1,14 @@
-// Package mcp is router0's read-only Model Context Protocol server, used by the
-// Zer0 master agent to ask about models, usage, spend and credits.
+// Package mcp is router0's Model Context Protocol server, used by the Zer0
+// master agent to ask about models, usage, spend and credits and, for Zer0
+// admins, to change org settings (service tokens, budgets, provider routing,
+// model aliases).
 //
 // Transport: Streamable HTTP, stateless, JSON responses only (POST /mcp). Auth is a
 // dedicated bearer token (ROUTER0_MCP_TOKEN), separate from r0-sk-... service
-// tokens, bound to exactly one org (ROUTER0_MCP_ORG). Nothing here mutates state
-// and no tool ever returns provider keys or token values.
+// tokens, bound to exactly one org (ROUTER0_MCP_ORG). Read tools never mutate
+// state. Write tools (see writes.go) are registered only with WithWriter, need
+// the Zer0 role admin, and are audit-logged. No tool returns provider keys; only
+// create_service_token returns a token value, once, in a DM with the asker.
 package mcp
 
 import (
@@ -14,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -68,15 +73,25 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 // Server is the http.Handler for /mcp.
 type Server struct {
 	cfg    Config
+	links  links
 	tools  []tool
 	hashes [][32]byte
 }
 
 // New builds the server over a data store.
 func New(cfg Config, store Store) *Server {
-	s := &Server{cfg: cfg, tools: buildTools(store, newLinks(cfg.DashboardURL))}
+	ln := newLinks(cfg.DashboardURL)
+	s := &Server{cfg: cfg, links: ln, tools: buildTools(store, ln)}
 	for _, t := range cfg.Tokens {
 		s.hashes = append(s.hashes, sha256.Sum256([]byte(t)))
+	}
+	return s
+}
+
+// WithWriter adds the write tools (org-admin changes) backed by w.
+func (s *Server) WithWriter(w Writer) *Server {
+	if w != nil {
+		s.tools = append(s.tools, buildWriteTools(w, s.links)...)
 	}
 	return s
 }
@@ -167,16 +182,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"protocolVersion": pv,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": "router0", "version": "1.0.0"},
-			"instructions":    "router0 is the LLM gateway. Read-only: models, providers, usage and spend (by model, app/service-token name, provider, day or hour), errors, failovers, latency, credits and run-out estimates for one org. Results link to the router0 dashboard.",
+			"instructions": "router0 is the LLM gateway. Reads: models, providers, usage and spend (by model, app/service-token name, provider, day or hour), errors, failovers, latency, credits and run-out estimates for one org. " +
+				"Writes (Zer0 admins only, confirmed by the asker first): create or revoke service tokens, set monthly budgets, change provider priority, enable or disable provider keys, add or change model aliases. Results link to the router0 dashboard.",
 		})
 	case "ping":
 		s.result(w, req.ID, map[string]any{})
 	case "tools/list":
 		list := make([]map[string]any, 0, len(s.tools))
 		for _, t := range s.tools {
+			// A write must not carry readOnlyHint: Zer0 asks the person to confirm it.
+			ann := map[string]any{"readOnlyHint": true}
+			if t.Write {
+				ann = map[string]any{"destructiveHint": t.Destructive, "openWorldHint": false}
+			}
 			list = append(list, map[string]any{
-				"name": t.Name, "description": t.Description, "inputSchema": t.InputSchema,
-				"annotations": map[string]any{"readOnlyHint": true},
+				"name": t.Name, "description": t.Description, "inputSchema": t.InputSchema, "annotations": ann,
 			})
 		}
 		s.result(w, req.ID, map[string]any{"tools": list})
@@ -210,24 +230,44 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request, req rpcRequest) {
 		writeRPCError(w, http.StatusOK, req.ID, -32602, "unknown tool: "+p.Name)
 		return
 	}
-	// Every tool is read-only, so each needs at least the Zer0 role viewer.
-	// A refusal is a tool result (isError), not a JSON-RPC error.
+	// Every tool needs a valid identity with at least the Zer0 role viewer; write
+	// tools need admin. A refusal is a tool result (isError), not a JSON-RPC error.
 	identity := s.cfg.Identity
 	if identity == nil {
 		identity = (*zer0.Gate)(nil) // refuses every call
 	}
-	if d := identity.Check(r.Context(), r.Header.Get(zer0.HeaderName), t.Name, zer0.RoleViewer); !d.Allowed {
-		s.result(w, req.ID, map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": d.Reason}}})
+	d := identity.Check(r.Context(), r.Header.Get(zer0.HeaderName), t.Name, zer0.RoleViewer)
+	if !d.Allowed {
+		s.refuse(w, req.ID, d.Reason)
 		return
 	}
-	out, err := t.Run(r.Context(), s.cfg.OrgID, p.Arguments)
+	ctx := r.Context()
+	if t.Write {
+		if !zer0.HasAtLeast(d.Roles, zer0.RoleAdmin) {
+			role := zer0.HighestRole(d.Roles)
+			slog.Info("mcp: write refused", "tool", t.Name, "sub", d.Sub, "tenant", d.Tenant, "reason", "role", "role", role)
+			s.refuse(w, req.ID, "Changing router0 settings needs the router0 role admin in Zer0 (you have "+role+"). Ask a Zer0 admin.")
+			return
+		}
+		var a struct {
+			Asker string `json:"asker_slack_id"`
+		}
+		_ = json.Unmarshal(p.Arguments, &a)
+		if a.Asker != "" && d.SlackUserID != "" && a.Asker != d.SlackUserID {
+			slog.Warn("mcp: write refused", "tool", t.Name, "sub", d.Sub, "tenant", d.Tenant, "reason", "asker_mismatch")
+			s.refuse(w, req.ID, "The person asking does not match the Zer0 identity on this call, so router0 refused it.")
+			return
+		}
+		ctx = withCaller(ctx, caller{Sub: d.Sub, Tenant: d.Tenant, Email: d.Email, SlackUserID: d.SlackUserID, Asker: a.Asker})
+	}
+	out, err := t.Run(ctx, s.cfg.OrgID, p.Arguments)
 	if err != nil {
 		var ue userError
 		msg := "internal error"
 		if errors.As(err, &ue) {
 			msg = ue.Error()
 		}
-		s.result(w, req.ID, map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": msg}}})
+		s.refuse(w, req.ID, msg)
 		return
 	}
 	text, _ := json.Marshal(out)
@@ -235,6 +275,11 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request, req rpcRequest) {
 		"content":           []map[string]any{{"type": "text", "text": string(text)}},
 		"structuredContent": out,
 	})
+}
+
+// refuse answers a tool call with an isError result carrying a plain reason.
+func (s *Server) refuse(w http.ResponseWriter, id json.RawMessage, reason string) {
+	s.result(w, id, map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": reason}}})
 }
 
 // userError is an error whose message is safe to show the model (bad arguments etc.).

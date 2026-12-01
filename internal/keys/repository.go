@@ -199,6 +199,20 @@ func (r *Repository) Disable(ctx context.Context, id, orgID string) error {
 	return nil
 }
 
+// Reactivate puts a key in status 'error' (taken out of routing after an auth
+// failure) back to 'active' and returns it; an active key is returned as is.
+// A disabled (deleted) key cannot be reactivated: ErrNotFound.
+func (r *Repository) Reactivate(ctx context.Context, id, orgID string) (*ProviderKey, error) {
+	k, err := scanKey(r.pool.QueryRow(ctx,
+		`UPDATE provider_keys SET status='active', updated_at=NOW()
+		 WHERE id=$1 AND org_id=$2 AND status<>'disabled'
+		 RETURNING `+keyCols, id, orgID))
+	if errors.Is(err, pgx.ErrNoRows) || isInvalidUUID(err) {
+		return nil, ErrNotFound
+	}
+	return k, err
+}
+
 // KeyUpdate is a partial update of a key (PATCH /api/keys/{id}). Nil fields
 // are left unchanged; SetBudget with a nil Budget clears the budget.
 type KeyUpdate struct {

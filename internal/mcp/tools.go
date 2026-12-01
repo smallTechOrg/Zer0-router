@@ -133,6 +133,11 @@ type tool struct {
 	Description string
 	InputSchema map[string]any
 	Run         func(ctx context.Context, orgID string, args json.RawMessage) (any, error)
+	// Write marks an org-admin change: no readOnlyHint (Zer0 asks the person to
+	// confirm first), needs the Zer0 role admin, audit-logged.
+	Write bool
+	// Destructive: the change removes access or cannot be undone from Zer0.
+	Destructive bool
 }
 
 func obj(props map[string]any) map[string]any {
@@ -176,6 +181,7 @@ const (
 	pageTokens    = "/dashboard/tokens"
 	pageProviders = "/dashboard/keys"
 	pageModels    = "/dashboard/catalog"
+	pageRouting   = "/dashboard/routing"
 	pageRequests  = "/dashboard/requests"
 )
 
