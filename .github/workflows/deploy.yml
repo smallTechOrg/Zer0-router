@@ -33,19 +33,17 @@ jobs:
       CLOUDSQL_INSTANCE: ${{ vars.GCP_CLOUDSQL_INSTANCE }}
       VPC_NETWORK: ${{ vars.GCP_VPC_NETWORK }}
       VPC_SUBNET: ${{ vars.GCP_VPC_SUBNET }}
-      ADMIN_EMAIL: ${{ vars.ROUTER0_ADMIN_EMAIL }}
       DB_MAX_CONNS: ${{ vars.ROUTER0_DB_MAX_CONNS }}
       # Public URLs: always the domains (deploys pass --no-default-url, so there is no run.app URL).
       GATEWAY_URL: ${{ vars.ROUTER0_GATEWAY_URL || 'https://api.router0.smalltech.in' }}
       DASH_URL: ${{ vars.ROUTER0_DASHBOARD_URL || 'https://router0.smalltech.in' }}
       MCP_ORG: ${{ vars.ROUTER0_MCP_ORG }}   # org id the read-only MCP token is bound to (required with ROUTER0_MCP_TOKEN)
-      # Zer0 identity (all optional; unset = today's behaviour). The client secret is the
-      # Secret Manager secret router0-zer0-client-secret, mounted only when ZER0_ISSUER is set.
+      # Zer0 identity (required: Google via Zer0 is the only sign-in and every MCP tool call
+      # needs X-Zer0-Identity; the gateway refuses to start without these). The client secret
+      # is the Secret Manager secret router0-zer0-client-secret.
       ZER0_ISSUER: ${{ vars.ROUTER0_ZER0_ISSUER }}
       ZER0_CLIENT_ID: ${{ vars.ROUTER0_ZER0_CLIENT_ID }}
       ZER0_TENANT_ORGS: ${{ vars.ROUTER0_ZER0_TENANT_ORGS }}
-      REQUIRE_IDENTITY: ${{ vars.ROUTER0_REQUIRE_IDENTITY }}
-      LEGACY_LOGIN: ${{ vars.ROUTER0_LEGACY_LOGIN }}
       GATEWAY_SERVICE: router0-gateway
       DASHBOARD_SERVICE: router0-dashboard
     steps:
@@ -76,18 +74,17 @@ jobs:
       - name: Deploy gateway to Cloud Run
         run: |
           set -euo pipefail
+          if [ -z "${ZER0_ISSUER}" ] || [ -z "${ZER0_TENANT_ORGS}" ]; then
+            echo "ROUTER0_ZER0_ISSUER and ROUTER0_ZER0_TENANT_ORGS repository variables are required" >&2; exit 1
+          fi
           # DASH_URL (job env) is the dashboard base URL for the links in MCP tool results.
           # Env vars joined with "|" (gcloud's ^|^ delimiter syntax), because
           # ROUTER0_ZER0_TENANT_ORGS may contain commas.
-          envs=(LOG_LEVEL=info "ADMIN_EMAIL=${ADMIN_EMAIL}" "DB_MAX_CONNS=${DB_MAX_CONNS:-1}" ROUTER0_RECORDER_SYNC=true
+          # The OIDC redirect URI is ROUTER0_DASHBOARD_URL + /auth/zer0/callback.
+          envs=(LOG_LEVEL=info "DB_MAX_CONNS=${DB_MAX_CONNS:-1}" ROUTER0_RECORDER_SYNC=true
                 "ROUTER0_MCP_ORG=${MCP_ORG}" "ROUTER0_DASHBOARD_URL=${DASH_URL%/}"
-                "ROUTER0_REQUIRE_IDENTITY=${REQUIRE_IDENTITY:-false}" "ROUTER0_LEGACY_LOGIN=${LEGACY_LOGIN:-false}")
-          SECRETS="DATABASE_URL=router0-database-url:latest,AES_KEY=router0-aes-key:latest,JWT_SECRET=router0-jwt-secret:latest,ADMIN_PASSWORD=router0-admin-password:latest,ROUTER0_MCP_TOKEN=router0-mcp-token:latest"
-          if [ -n "${ZER0_ISSUER}" ]; then
-            # Zer0 on: the OIDC redirect URI is ROUTER0_DASHBOARD_URL + /auth/zer0/callback.
-            envs+=("ROUTER0_ZER0_ISSUER=${ZER0_ISSUER}" "ROUTER0_ZER0_CLIENT_ID=${ZER0_CLIENT_ID:-router0}" "ROUTER0_ZER0_TENANT_ORGS=${ZER0_TENANT_ORGS}")
-            SECRETS="${SECRETS},ROUTER0_ZER0_CLIENT_SECRET=router0-zer0-client-secret:latest"
-          fi
+                "ROUTER0_ZER0_ISSUER=${ZER0_ISSUER}" "ROUTER0_ZER0_CLIENT_ID=${ZER0_CLIENT_ID:-router0}" "ROUTER0_ZER0_TENANT_ORGS=${ZER0_TENANT_ORGS}")
+          SECRETS="DATABASE_URL=router0-database-url:latest,AES_KEY=router0-aes-key:latest,JWT_SECRET=router0-jwt-secret:latest,ROUTER0_MCP_TOKEN=router0-mcp-token:latest,ROUTER0_ZER0_CLIENT_SECRET=router0-zer0-client-secret:latest"
           ENV_VARS="^|^$(IFS='|'; echo "${envs[*]}")"
           args=(
             --image "${REGISTRY}/gateway:${GITHUB_SHA}"
@@ -119,11 +116,15 @@ jobs:
       - name: Gateway smoke test
         run: |
           # /health, not /healthz: Google's front end reserves /healthz.
+          ok=""
           for i in $(seq 1 15); do
-            if curl -fsS "${GATEWAY_URL}/health" | tee /dev/stderr | grep -q '"status":"ok"'; then exit 0; fi
+            if curl -fsS "${GATEWAY_URL}/health" | tee /dev/stderr | grep -q '"status":"ok"'; then ok=1; break; fi
             sleep 4
           done
-          echo "gateway did not become healthy" >&2; exit 1
+          [ -n "${ok}" ] || { echo "gateway did not become healthy" >&2; exit 1; }
+          # Sign in with Google (via Zer0) is the only sign-in, so it must be configured.
+          curl -fsS "${GATEWAY_URL}/auth/config" | tee /dev/stderr | grep -q '"google_sign_in":true' ||
+            { echo "gateway: Sign in with Google is not configured" >&2; exit 1; }
 
       # ── Dashboard ───────────────────────────────────────────────────────
       # next.config.mjs bakes the gateway URL into the proxy rewrites at build time.
@@ -158,6 +159,7 @@ jobs:
 
       - name: Dashboard smoke test
         run: |
+          # /auth/login is the dashboard's sign-in page (Sign in with Google only).
           for i in $(seq 1 15); do
             code=$(curl -s -o /dev/null -w '%{http_code}' "${DASHBOARD_URL}/auth/login" || true)
             [ "${code}" = "200" ] && exit 0

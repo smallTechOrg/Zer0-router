@@ -27,7 +27,7 @@ Pages, plus API calls for writes. No data is stored in the browser except NextAu
 
 ### Navigation (sidebar, brand "router0")
 
-`Overview` (`/dashboard`) · `Tokens` · `Provider Keys` · `Routing` · `Requests` · `Catalog` (P2) · `Costs` · `Admin` (platform admins only: invites, users/orgs, legacy models).
+`Overview` (`/dashboard`) · `Tokens` · `Provider Keys` · `Routing` · `Requests` · `Catalog` (P2) · `Costs` · `Admin` (platform admins only: users/orgs, legacy models; no invites, access comes from Zer0).
 
 ### Overview (`/dashboard`) — Phase 1
 
@@ -60,7 +60,7 @@ Search box (`?q=`) and a **kind filter** (`all | chat | image | audio | embeddin
 
 ### Costs (`/dashboard/costs`) — existing, org-scoped; P3 adds per-key month-to-date spend vs budget bars.
 
-### Admin (`/dashboard/admin`) — existing; invite form gains an optional "Join existing org" select.
+### Admin (`/dashboard/admin`) — organizations and users (the invite form is removed: access comes from Zer0 roles).
 
 ### Styling and errors
 

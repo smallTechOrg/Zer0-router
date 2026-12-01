@@ -33,11 +33,9 @@ func TestIdentityOnToolCalls(t *testing.T) {
 	prov := zer0.NewProvider(is.URL, nil)
 	prov.MinRefetch = 0
 	cfg := zer0.Config{Issuer: is.URL, TenantOrgs: map[string]string{"smalltech": org, "acme": "22222222-2222-2222-2222-222222222222"}}
-	mk := func(require bool) (*Server, *fakeStore) {
-		c := cfg
-		c.RequireIdentity = require
+	mk := func() (*Server, *fakeStore) {
 		st := &fakeStore{}
-		return New(Config{Tokens: []string{"tok-a"}, OrgID: org, Identity: &zer0.Gate{Provider: prov, Config: c, OrgID: org}}, st), st
+		return New(Config{Tokens: []string{"tok-a"}, OrgID: org, Identity: &zer0.Gate{Provider: prov, Config: cfg, OrgID: org}}, st), st
 	}
 	now := time.Now()
 	sign := func(mut func(map[string]any)) string {
@@ -52,30 +50,28 @@ func TestIdentityOnToolCalls(t *testing.T) {
 
 	type tc struct {
 		name     string
-		require  bool
 		identity string
 		allowed  bool
 		reason   string
 	}
 	cases := []tc{
-		{"valid viewer", false, sign(nil), true, ""},
-		{"valid admin", true, sign(func(c map[string]any) { c["roles"] = []string{"admin"} }), true, ""},
-		{"wrong aud", false, sign(func(c map[string]any) { c["aud"] = "sales0" }), false, zer0.ReasonInvalid},
-		{"wrong iss", false, sign(func(c map[string]any) { c["iss"] = "https://not-zer0.example" }), false, zer0.ReasonInvalid},
-		{"expired", false, sign(func(c map[string]any) {
+		{"valid viewer", sign(nil), true, ""},
+		{"valid admin", sign(func(c map[string]any) { c["roles"] = []string{"admin"} }), true, ""},
+		{"wrong aud", sign(func(c map[string]any) { c["aud"] = "sales0" }), false, zer0.ReasonInvalid},
+		{"wrong iss", sign(func(c map[string]any) { c["iss"] = "https://not-zer0.example" }), false, zer0.ReasonInvalid},
+		{"expired", sign(func(c map[string]any) {
 			c["iat"] = now.Add(-20 * time.Minute).Unix()
 			c["exp"] = now.Add(-16 * time.Minute).Unix()
 		}), false, zer0.ReasonInvalid},
-		{"bad signature", false, fakezer0.SignWith(t, other, "k1", is.Claims(zer0.AgentName, now)), false, zer0.ReasonInvalid},
-		{"wrong tenant", false, sign(func(c map[string]any) { c["tenant"] = "nobody" }), false, "router0 is not set up for tenant nobody. Ask a Zer0 admin."},
-		{"tenant mapped to another org", false, sign(func(c map[string]any) { c["tenant"] = "acme" }), false, "router0 is not set up for tenant acme. Ask a Zer0 admin."},
-		{"missing role", false, sign(func(c map[string]any) { c["roles"] = []string{} }), false, zer0.ReasonNoAccess},
-		{"no header, not required", false, "", true, ""},
-		{"no header, required", true, "", false, zer0.ReasonMissing},
+		{"bad signature", fakezer0.SignWith(t, other, "k1", is.Claims(zer0.AgentName, now)), false, zer0.ReasonInvalid},
+		{"wrong tenant", sign(func(c map[string]any) { c["tenant"] = "nobody" }), false, "router0 is not set up for tenant nobody. Ask a Zer0 admin."},
+		{"tenant mapped to another org", sign(func(c map[string]any) { c["tenant"] = "acme" }), false, "router0 is not set up for tenant acme. Ask a Zer0 admin."},
+		{"missing role", sign(func(c map[string]any) { c["roles"] = []string{} }), false, zer0.ReasonNoAccess},
+		{"no header", "", false, zer0.ReasonMissing},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			s, st := mk(c.require)
+			s, st := mk()
 			w := postIdentity(s, c.identity, callBody)
 			if w.Code != 200 {
 				t.Fatalf("HTTP %d", w.Code)
@@ -101,7 +97,7 @@ func TestIdentityOnToolCalls(t *testing.T) {
 	}
 
 	// Unknown kid after key rotation: refetched once, accepted.
-	s, _ := mk(true)
+	s, _ := mk()
 	is.AddKey(t, "k-rotated")
 	before := is.JWKSFetches.Load()
 	if r := decodeBody(t, postIdentity(s, sign(nil), callBody))["result"].(map[string]any); r["isError"] == true {
@@ -111,8 +107,8 @@ func TestIdentityOnToolCalls(t *testing.T) {
 		t.Fatalf("expected exactly one JWKS refetch, got %d", is.JWKSFetches.Load()-before)
 	}
 
-	// tools/list stays unfiltered even when identity is required and absent.
-	s, _ = mk(true)
+	// tools/list stays unfiltered even without an identity.
+	s, _ = mk()
 	if m := decodeBody(t, postIdentity(s, "", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)); m["result"] == nil {
 		t.Fatalf("tools/list: %v", m)
 	}
@@ -122,8 +118,9 @@ func TestIdentityNotConfigured(t *testing.T) {
 	is := fakezer0.New(t)
 	s := New(Config{Tokens: []string{"tok-a"}, OrgID: org}, &fakeStore{}) // Identity nil
 	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_models","arguments":{}}}`
-	if r := decodeBody(t, postIdentity(s, "", body))["result"].(map[string]any); r["isError"] == true {
-		t.Fatalf("legacy call refused: %v", r)
+	if r := decodeBody(t, postIdentity(s, "", body))["result"].(map[string]any); r["isError"] != true ||
+		r["content"].([]any)[0].(map[string]any)["text"] != zer0.ReasonMissing {
+		t.Fatalf("call without identity must be refused: %v", r)
 	}
 	tok := is.Sign(t, is.Claims(zer0.AgentName, time.Now()))
 	r := decodeBody(t, postIdentity(s, tok, body))["result"].(map[string]any)

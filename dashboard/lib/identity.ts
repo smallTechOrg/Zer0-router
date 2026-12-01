@@ -7,7 +7,7 @@
  * /auth/zer0/callback (this dashboard), which hands code + state + flow to the NextAuth
  * credentials provider below. Its authorize() calls the gateway's /auth/zer0/exchange
  * server-side, which redeems the code with the client secret, verifies the ID token and
- * returns router0's own session (same shape as /auth/login).
+ * returns router0's own session. This is the dashboard's only sign-in.
  */
 
 export const IDENTITY_PROVIDER_ID = 'zer0';
@@ -16,17 +16,16 @@ const FLOW_KEY = 'router0.signin.flow';
 
 export interface AuthConfig {
   google_sign_in: boolean;
-  legacy_login: boolean;
 }
 
-/** Which sign-in methods the gateway offers. Falls back to password login if unreachable. */
+/** Whether the gateway can offer "Sign in with Google" (false if it is unreachable). */
 export async function fetchAuthConfig(): Promise<AuthConfig> {
   try {
     const res = await fetch('/go/auth/config', { cache: 'no-store' });
     if (!res.ok) throw new Error(String(res.status));
     return (await res.json()) as AuthConfig;
   } catch {
-    return { google_sign_in: false, legacy_login: true };
+    return { google_sign_in: false };
   }
 }
 

@@ -51,8 +51,8 @@ type Deps struct {
 	Balance balance.Options
 	// MCP overrides the MCP server config; nil reads ROUTER0_MCP_TOKEN / ROUTER0_MCP_ORG.
 	MCP *mcp.Config
-	// Zer0 overrides the Zer0 identity config; nil reads ROUTER0_ZER0_* / ROUTER0_REQUIRE_IDENTITY /
-	// ROUTER0_LEGACY_LOGIN. The MCP identity gate is always built from it (also when MCP is overridden).
+	// Zer0 overrides the Zer0 identity config; nil reads ROUTER0_ZER0_* (cmd/router refuses
+	// to start without them). The MCP identity gate is always built from it (also when MCP is overridden).
 	Zer0 *zer0.Config
 }
 
@@ -100,7 +100,7 @@ func Build(d Deps) *App {
 	} else {
 		c, err := zer0.ConfigFromEnv(os.Getenv)
 		if err != nil {
-			slog.Error("zer0: identity disabled, bad config", "error", err)
+			slog.Error("zer0: sign-in and MCP tool calls refused, bad config", "error", err)
 		}
 		zcfg = c
 	}
@@ -111,10 +111,10 @@ func Build(d Deps) *App {
 	if zcfg.Issuer != "" && !zcfg.WebEnabled() {
 		slog.Info("zer0: web sign-in off (needs ROUTER0_ZER0_CLIENT_ID, ROUTER0_ZER0_CLIENT_SECRET and ROUTER0_DASHBOARD_URL or ROUTER0_ZER0_REDIRECT_URL)")
 	}
-	slog.Info("zer0: identity config", "issuer", zcfg.Issuer, "web_sign_in", zcfg.WebEnabled(), "legacy_login", zcfg.LegacyLoginAllowed(),
-		"require_identity", zcfg.RequireIdentity, "tenants", len(zcfg.TenantOrgs), "redirect_uri", zcfg.RedirectURL)
+	slog.Info("zer0: identity config", "issuer", zcfg.Issuer, "web_sign_in", zcfg.WebEnabled(),
+		"tenants", len(zcfg.TenantOrgs), "redirect_uri", zcfg.RedirectURL)
 
-	authHandler := handlers.NewAuthHandler(pool, d.JWTSecret).WithPasswordLogin(zcfg.LegacyLoginAllowed())
+	authHandler := handlers.NewAuthHandler(pool, d.JWTSecret)
 	var webProv *zer0.Provider
 	if zcfg.WebEnabled() {
 		webProv = zprov
@@ -184,9 +184,7 @@ func Build(d Deps) *App {
 	r.Get("/", healthz(pool))
 	r.Get("/metrics", promhttp.Handler().ServeHTTP)
 
-	// Auth (humans)
-	r.Post("/auth/register", authHandler.Register)
-	r.Post("/auth/login", authHandler.Login)
+	// Auth (humans): the only sign-in is Google via Zer0; these keep router0's own session.
 	r.Post("/auth/logout", authHandler.Logout)
 	r.Post("/auth/refresh", authHandler.Refresh)
 	r.With(jwt).Get("/auth/me", authHandler.Me)
@@ -262,7 +260,6 @@ func Build(d Deps) *App {
 	r.Group(func(r chi.Router) {
 		r.Use(jwt)
 		r.Use(auth.AdminOnly)
-		r.Post("/admin/invites", adminHandler.CreateInvite)
 		r.Get("/admin/users", adminHandler.ListUsers)
 		r.Get("/admin/orgs", adminHandler.ListOrgs)
 		r.Post("/admin/provider-keys", adminHandler.SetProviderKey)

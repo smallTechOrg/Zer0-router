@@ -49,45 +49,16 @@ func fixture(t *testing.T, groqKeys []string, orKeys []string) (*env, *tenant, s
 
 var tokenRe = regexp.MustCompile(`^r0-sk-[1-9A-HJ-NP-Za-km-z]{32}$`)
 
-func TestPhase1_RegisterCreatesOrg(t *testing.T) {
+// TestPhase1_OrgRoles: people get in through Zer0 sign-in (covered in
+// internal/server); here an owner and a member of one org use the dashboard API.
+func TestPhase1_OrgRoles(t *testing.T) {
 	e := newEnv(t)
 	email := uniq("owner") + "@example.test"
-	invite := e.invite(email, "", "")
-
-	// short password -> 422 (invite stays usable)
-	assertErr(t, e.register(email, "short-pw-10", "", invite), 422, "validation_error", "password_too_short")
-
 	orgName := "Acme " + uniq("org")
-	r := e.register(email, "correct-horse-battery", orgName, invite)
-	assertStatus(t, r, 201)
-	j := r.json()
-	if _, has := j["zer0_key"]; has {
-		t.Fatalf("register response must not carry zer0_key: %s", r)
-	}
-	if str(dig(j, "org", "role")) != "owner" || str(dig(j, "org", "name")) != orgName || str(j["access_token"]) == "" {
-		t.Fatalf("unexpected register body: %s", r)
-	}
-	orgID := str(dig(j, "org", "id"))
-	userID := str(dig(j, "user", "id"))
-	var n int
-	if err := e.pool.QueryRow(context.Background(),
-		`SELECT count(*) FROM org_members m JOIN orgs o ON o.id = m.org_id WHERE m.user_id = $1 AND o.id = $2 AND m.role = 'owner'`,
-		userID, orgID).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("org_members owner row: n=%d err=%v", n, err)
-	}
-
-	// invite reuse -> 409; unknown -> 400
-	assertErr(t, e.register(uniq("x")+"@example.test", "correct-horse-battery", "", invite), 409, "conflict", "invite_used")
-	assertErr(t, e.register(uniq("x")+"@example.test", "correct-horse-battery", "", "nope"), 400, "validation_error", "invalid_invite")
-	// expired -> 410
-	exp := e.invite(uniq("exp")+"@example.test", "", "")
-	if _, err := e.pool.Exec(context.Background(), `UPDATE invites SET expires_at = NOW() - INTERVAL '1 hour' WHERE token = $1`, exp); err != nil {
-		t.Fatal(err)
-	}
-	assertErr(t, e.register(uniq("x")+"@example.test", "correct-horse-battery", "", exp), 410, "gone", "invite_expired")
+	owner := e.addUser(email, "", "", orgName)
+	orgID, userID := owner.orgID, owner.userID
 
 	// GET /auth/me returns the org (dashboard shape)
-	owner := &tenant{e: e, orgID: orgID, userID: userID, jwt: str(j["access_token"])}
 	me := owner.api("GET", "/auth/me", nil)
 	assertStatus(t, me, 200)
 	if str(dig(me.json(), "org", "id")) != orgID || str(dig(me.json(), "org", "role")) != "owner" ||
@@ -95,14 +66,11 @@ func TestPhase1_RegisterCreatesOrg(t *testing.T) {
 		t.Fatalf("/auth/me: %s", me)
 	}
 
-	// invite into the existing org as member -> member; writes are 403, reads 200
+	// a member of the same org: writes are 403, reads 200
 	member := owner.newMember()
-	if member.orgID != orgID {
-		t.Fatalf("member joined org %s, want %s", member.orgID, orgID)
-	}
 	mj := member.api("GET", "/auth/me", nil).json()
-	if str(dig(mj, "org", "role")) != "member" {
-		t.Fatalf("member role: %v", mj)
+	if str(dig(mj, "org", "role")) != "member" || str(dig(mj, "org", "id")) != orgID {
+		t.Fatalf("member: %v", mj)
 	}
 	assertErr(t, member.api("POST", "/api/tokens", J{"name": "nope"}), 403, "forbidden", "org_role_required")
 	assertErr(t, member.api("POST", "/api/keys", J{"provider": "groq", "key": "mock-ok-x", "label": "x"}), 403, "forbidden", "org_role_required")
@@ -131,12 +99,12 @@ func TestPhase1_RegisterCreatesOrg(t *testing.T) {
 	if !found {
 		t.Fatalf("org %s not in /admin/orgs", orgID)
 	}
-	au := e.do("GET", "/admin/users", e.admin, nil, nil)
-	assertStatus(t, au, 200)
-	inv := e.do("POST", "/admin/invites", e.admin, J{"email": uniq("i") + "@example.test"}, nil)
-	if inv.json()["token"] == nil || inv.json()["expires_at"] == nil {
-		t.Fatalf("invite shape: %s", inv)
-	}
+	assertStatus(t, e.do("GET", "/admin/users", e.admin, nil, nil), 200)
+
+	// no password login, registration or invites
+	assertStatus(t, e.do("POST", "/auth/login", "", J{"email": email, "password": "correct-horse-battery"}, nil), 404)
+	assertStatus(t, e.do("POST", "/auth/register", "", J{"invite_token": "x", "email": email, "password": "correct-horse-battery"}, nil), 404)
+	assertStatus(t, e.do("POST", "/admin/invites", e.admin, J{"email": uniq("i") + "@example.test"}, nil), 404)
 }
 
 func TestPhase1_TokenLifecycle(t *testing.T) {

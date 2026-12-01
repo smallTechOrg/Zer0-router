@@ -1,9 +1,9 @@
 'use client';
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuth, useLoader } from '@/lib/hooks';
-import { createInvite, errorMessage, listAdminOrgs, listAdminUsers, type Invite } from '@/lib/api';
-import { btnPrimary, Card, CopyButton, EmptyState, ErrorBanner, fmtTime, inputCls, Loading, PageHeader, tdCls, thCls } from '@/components/ui';
+import { listAdminOrgs, listAdminUsers } from '@/lib/api';
+import { Card, EmptyState, ErrorBanner, fmtTime, Loading, PageHeader, tdCls, thCls } from '@/components/ui';
 
 export default function AdminPage() {
   const { token, isPlatformAdmin, sessionLoading } = useAuth();
@@ -11,85 +11,24 @@ export default function AdminPage() {
   const users = useLoader((t) => listAdminUsers(t), isPlatformAdmin ? token : undefined);
   const orgs = useLoader((t) => listAdminOrgs(t), isPlatformAdmin ? token : undefined);
 
-  const [email, setEmail] = useState('');
-  const [orgId, setOrgId] = useState('');
-  const [orgRole, setOrgRole] = useState<'member' | 'admin'>('member');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [invite, setInvite] = useState<Invite | null>(null);
-
   useEffect(() => {
     if (!sessionLoading && !isPlatformAdmin) router.replace('/dashboard');
   }, [sessionLoading, isPlatformAdmin, router]);
-
-  async function onInvite(e: React.FormEvent) {
-    e.preventDefault();
-    if (!token) return;
-    setBusy(true); setError(''); setInvite(null);
-    try {
-      const inv = await createInvite(token, {
-        ...(email ? { email } : {}),
-        ...(orgId ? { org_id: orgId, org_role: orgRole } : {}),
-      });
-      setInvite(inv);
-      setEmail('');
-      users.reload(true);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  }
 
   if (sessionLoading || !isPlatformAdmin) return null;
 
   const orgList = orgs.data?.orgs ?? [];
   const userList = users.data?.users ?? [];
-  const registerUrl = typeof window !== 'undefined' ? `${window.location.origin}/auth/register` : '/auth/register';
 
   return (
     <div className="space-y-6">
-      <PageHeader title="Admin" subtitle="Platform administration: invites, organizations and users." />
+      <PageHeader title="Admin" subtitle="Platform administration: organizations and users." />
       <ErrorBanner message={users.error || orgs.error} onRetry={() => { users.reload(); orgs.reload(); }} />
 
-      <Card title="Create invite">
-        <form onSubmit={onInvite} className="space-y-4 p-5">
-          <ErrorBanner message={error} />
-          {invite && (
-            <div role="status" className="space-y-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-4">
-              <p className="text-sm font-medium text-emerald-300">Invite created. Share this token (email is not sent):</p>
-              <div className="flex items-center gap-2">
-                <code className="flex-1 break-all rounded bg-neutral-800 px-3 py-2 font-mono text-sm text-white">{invite.token}</code>
-                <CopyButton text={invite.token} />
-              </div>
-              <p className="text-xs text-neutral-400">
-                Expires {fmtTime(invite.expires_at)}. Registration page: <span className="font-mono">{registerUrl}</span>
-              </p>
-            </div>
-          )}
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 lg:items-end">
-            <div>
-              <label htmlFor="i-email" className="mb-1.5 block text-sm font-medium text-neutral-300">Email (optional)</label>
-              <input id="i-email" type="email" className={inputCls} value={email} onChange={(e) => setEmail(e.target.value)} placeholder="user@example.com" />
-            </div>
-            <div>
-              <label htmlFor="i-org" className="mb-1.5 block text-sm font-medium text-neutral-300">Organization</label>
-              <select id="i-org" className={inputCls} value={orgId} onChange={(e) => setOrgId(e.target.value)}>
-                <option value="">New organization (invitee becomes owner)</option>
-                {orgList.map((o) => <option key={o.id} value={o.id}>Join: {o.name}</option>)}
-              </select>
-            </div>
-            <div>
-              <label htmlFor="i-role" className="mb-1.5 block text-sm font-medium text-neutral-300">Org role</label>
-              <select id="i-role" className={inputCls} value={orgRole} onChange={(e) => setOrgRole(e.target.value as any)} disabled={!orgId}>
-                <option value="member">member (read-only)</option>
-                <option value="admin">admin</option>
-              </select>
-            </div>
-            <button type="submit" className={btnPrimary} disabled={busy}>{busy ? 'Creating…' : 'Create invite'}</button>
-          </div>
-        </form>
-      </Card>
+      <p className="text-sm text-neutral-400">
+        There are no invites or passwords: people sign in with Google, and access is granted with their roles in the
+        identity hub. A person appears here after their first sign-in.
+      </p>
 
       <Card title="Organizations">
         <div className="overflow-x-auto">

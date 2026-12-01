@@ -111,23 +111,11 @@ Phase 2 adds org aliases as extra entries with `"router0":{"alias_of":"claude-so
 
 ## Authentication
 
-### `POST /auth/register` — Phase 1 (changed)
+The only way to sign in is **Sign in with Google via Zer0** (below). There is no email/password login, registration or invite: `POST /auth/login`, `POST /auth/register` and `POST /admin/invites` are removed (404). The `users`, `invites`, `orgs` and `org_members` tables and rows are kept.
 
-Body: `{"invite_token":"…","email":"a@b.co","password":"min 12 chars","org_name":"Acme"}` (`org_name` optional, default = email).
-- Invite without `org_id` → creates an org; user becomes `owner`.
-- Invite with `org_id` → user joins that org with `invites.org_role` (default `member`).
+### `POST /auth/refresh`, `POST /auth/logout`
 
-201:
-```json
-{"user":{"id":"…","email":"a@b.co","role":"user","status":"active","created_at":"…"},
- "org":{"id":"…","name":"Acme","role":"owner"},
- "access_token":"<jwt>"}
-```
-The response no longer contains `zer0_key`; the dashboard sends new users to `/dashboard/tokens` to create their first token. Errors unchanged: 400 invalid invite, 409 used invite / email exists, 410 expired, 422 short password.
-
-### `POST /auth/login`, `POST /auth/refresh`, `POST /auth/logout` — unchanged
-
-Access tokens gain an `org_id` claim. A JWT without `org_id` (issued before the upgrade) is accepted; middleware then loads the org from `org_members`.
+`/auth/refresh` reads the `refresh_token` cookie set at sign-in and returns `{"access_token"}`; `/auth/logout` clears it. Access tokens carry an `org_id` claim. A JWT without `org_id` is accepted; middleware then loads the org from `org_members`.
 
 ### `GET /auth/me` — Phase 1 (changed)
 
@@ -135,11 +123,11 @@ Access tokens gain an `org_id` claim. A JWT without `org_id` (issued before the 
 
 ### Sign in with Google via Zer0 (Zer0 identity contract v1, part B)
 
-Configured by `ROUTER0_ZER0_ISSUER`, `ROUTER0_ZER0_CLIENT_ID`, `ROUTER0_ZER0_CLIENT_SECRET`, `ROUTER0_ZER0_TENANT_ORGS` and the redirect URI (`ROUTER0_ZER0_REDIRECT_URL`, default `ROUTER0_DASHBOARD_URL` + `/auth/zer0/callback`). Off when any is missing.
+Configured by `ROUTER0_ZER0_ISSUER`, `ROUTER0_ZER0_CLIENT_ID`, `ROUTER0_ZER0_CLIENT_SECRET`, `ROUTER0_ZER0_TENANT_ORGS` and the redirect URI (`ROUTER0_ZER0_REDIRECT_URL`, default `ROUTER0_DASHBOARD_URL` + `/auth/zer0/callback`). All are required: the gateway refuses to start without them.
 
-- `GET /auth/config` → `{"google_sign_in": bool, "legacy_login": bool}`. `legacy_login` is true when Zer0 sign-in is off or `ROUTER0_LEGACY_LOGIN=true`. While it is false, `POST /auth/login` and `POST /auth/register` answer `403 legacy_login_disabled`. `/auth/refresh` and `/auth/logout` are unaffected.
+- `GET /auth/config` → `{"google_sign_in": bool}` (true in any running gateway; the login page shows the Google button when it is).
 - `POST /auth/zer0/start` (no body) → `{"authorization_url","flow"}`. The URL is Zer0's `authorization_endpoint` (from discovery) with `response_type=code`, `client_id`, `redirect_uri`, `scope=openid email profile`, `state`, `nonce`, `code_challenge` (S256) and `tenant` when exactly one tenant is mapped. `flow` is opaque: state, nonce and PKCE verifier sealed with AES-GCM (key derived from `JWT_SECRET`), valid 10 minutes. The dashboard keeps it in `sessionStorage`. `404 zer0_disabled` when off; `502 zer0_unavailable` when discovery fails.
-- `POST /auth/zer0/exchange` `{"code","state","flow"}` → the same 200 body and refresh cookie as `POST /auth/login`. Steps: open `flow`; `state` must match; redeem `code` at the `token_endpoint` (client_secret_basic, `redirect_uri`, `code_verifier`); verify the ID token (RS256 via JWKS, `iss`, `aud` = client id, `exp`/`iat` with 60 s skew, `nonce`, `email_verified` true); map `tenant` to an org; map roles; find or create the user (one already in another org signs in to that org with its role there); issue router0's own session. Errors (`error.code`): 400 `missing_fields`, `invalid_flow`, `state_mismatch`; 502 `code_exchange_failed`; 401 `invalid_id_token`, `nonce_mismatch`; 403 `email_unverified`, `tenant_not_mapped`, `no_access`, `account_disabled`; 409 `identity_conflict` (the email is linked to another Zer0 `sub`).
+- `POST /auth/zer0/exchange` `{"code","state","flow"}` → 200 `{"access_token","refresh_token","user":{"id","email","role","status"},"org":{"id","name","role"}}` and the `refresh_token` cookie. Steps: open `flow`; `state` must match; redeem `code` at the `token_endpoint` (client_secret_basic, `redirect_uri`, `code_verifier`); verify the ID token (RS256 via JWKS, `iss`, `aud` = client id, `exp`/`iat` with 60 s skew, `nonce`, `email_verified` true); map `tenant` to an org; map roles; find or create the user (one already in another org signs in to that org with its role there); issue router0's own session. Errors (`error.code`): 400 `missing_fields`, `invalid_flow`, `state_mismatch`; 502 `code_exchange_failed`; 401 `invalid_id_token`, `nonce_mismatch`; 403 `email_unverified`, `tenant_not_mapped`, `no_access`, `account_disabled`; 409 `identity_conflict` (the email is linked to another Zer0 `sub`).
 
 User matching: `users.zer0_tenant` + `users.zer0_sub`, else the verified email (lower-cased), which is then linked; else a new user (platform role `user`, no usable password). Org role from the Zer0 router0 role, applied on every sign-in: `viewer` → `member`, `editor` → `admin`, `admin` → `admin`; an existing `owner` stays `owner`; no role → `no_access`.
 
@@ -295,7 +283,7 @@ Query: `limit` (default 50, max 200), `before` (RFC3339 cursor on `created_at`),
 
 | Method | Path | Change |
 |--------|------|--------|
-| `POST` | `/admin/invites` | Body gains optional `org_id`, `org_role` (`admin`/`member`); without `org_id` the invitee gets a new org |
+| `POST` | `/admin/invites` | Removed: access comes from Zer0 roles (Sign in with Google via Zer0) |
 | `GET` | `/admin/users` | Each user gains `org: {id, name, role}` |
 | `GET` | `/admin/orgs` | New: list orgs with member, token, key counts |
 | `GET`/`POST` | `/admin/provider-keys`, `/admin/models`, `/admin/discovery`, `/admin/perf-test` | Unchanged (legacy global discovery) |
@@ -309,7 +297,7 @@ Query: `limit` (default 50, max 200), `before` (RFC3339 cursor on `created_at`),
 
 Every tool has `annotations.readOnlyHint: true` and an `inputSchema`; results carry `structuredContent` plus the same JSON as text. Bad arguments and backend failures are `isError: true` results. No tool returns provider keys, key ids, token values or token hashes; service tokens appear by name only. Zer0's injected `audience`, `conversation` and `asker_slack_id` are not declared (router0 data is org-level, not per-asker).
 
-**Caller identity (Zer0 identity contract v1, part A):** Zer0 also sends `X-Zer0-Identity: <JWT>`. On `tools/call` router0 verifies it: RS256 with a key from `{ROUTER0_ZER0_ISSUER}` discovery/JWKS (cached ≤ 1 h, one refetch on an unknown `kid`), `iss`, `aud` = `router0`, `exp`/`iat` (60 s skew, `exp - iat` ≤ 300 s), `typ` = `zer0-identity`. The `tenant` claim must map (`ROUTER0_ZER0_TENANT_ORGS`) to `ROUTER0_MCP_ORG`. Every tool is a read and needs role `viewer` or higher. A refusal is a normal result with `isError: true` and a plain reason (for example "You don't have access to router0. Ask a Zer0 admin."), never a JSON-RPC error. Without the header the call behaves as before (logged as "no identity") unless `ROUTER0_REQUIRE_IDENTITY=true`, which refuses it. A header is always verified; without a configured issuer it is refused. `tools/list` is not filtered. Logs carry `sub`, `tenant`, tool and decision, never the token.
+**Caller identity (Zer0 identity contract v1, part A):** Zer0 also sends `X-Zer0-Identity: <JWT>`. On `tools/call` router0 verifies it: RS256 with a key from `{ROUTER0_ZER0_ISSUER}` discovery/JWKS (cached ≤ 1 h, one refetch on an unknown `kid`), `iss`, `aud` = `router0`, `exp`/`iat` (60 s skew, `exp - iat` ≤ 300 s), `typ` = `zer0-identity`. The `tenant` claim must map (`ROUTER0_ZER0_TENANT_ORGS`) to `ROUTER0_MCP_ORG`. Every tool is a read and needs role `viewer` or higher. A refusal is a normal result with `isError: true` and a plain reason (for example "You don't have access to router0. Ask a Zer0 admin."), never a JSON-RPC error. A call without the header is refused ("This router0 call carries no Zer0 identity…"). `tools/list` is not filtered. Logs carry `sub`, `tenant`, tool and decision, never the token.
 
 **Dashboard links:** when the optional env var `ROUTER0_DASHBOARD_URL` (absolute `http(s)` base URL of the dashboard, no query or fragment) is set, every result has `url`, the absolute link to the matching dashboard page. Unset or invalid: `url` is omitted.
 

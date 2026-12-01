@@ -19,7 +19,7 @@ make db                               # creates databases router0 and router0_te
 cp .env.example .env
 # edit .env: DATABASE_URL=postgres://<your-os-user>@127.0.0.1:5432/router0?sslmode=disable
 #            AES_KEY=$(openssl rand -hex 32)   JWT_SECRET=$(openssl rand -base64 32)
-#            ADMIN_EMAIL / ADMIN_PASSWORD
+#            ROUTER0_ZER0_* and ROUTER0_DASHBOARD_URL (required, see "Sign-in and identity via Zer0")
 ```
 
 Use `127.0.0.1`, not `localhost` (IPv6 `::1` is refused). Set `GO111MODULE=on` for every Go command (the Makefile does).
@@ -39,7 +39,7 @@ source .env && GROQ_BASE_URL=http://127.0.0.1:9901/v1 OPENROUTER_BASE_URL=http:/
 cd dashboard && pnpm install && pnpm dev     # http://localhost:3000
 ```
 
-Log in as the admin (`ADMIN_EMAIL` / `ADMIN_PASSWORD`; the admin gets its own org), create an invite on the Admin page, open the invite link in a private window and register an owner. Then:
+Sign in with Google (via Zer0) at http://localhost:3000/auth/login. There are no passwords or invites: access comes from your Zer0 router0 role, and you land in the org your tenant maps to (create it first with `psql router0 -c "INSERT INTO orgs (name) VALUES ('dev') RETURNING id"` and put that id in `ROUTER0_ZER0_TENANT_ORGS`). To be a platform admin: `UPDATE users SET role = 'admin' WHERE email = '<you>'` after the first sign-in. Then:
 
 1. **Provider Keys:** the mock picks its behaviour from the key you add. Add Groq `mock-429-15-a` (label `groq-a`), Groq `mock-ok-b` (`groq-b`) and OpenRouter `mock-ok-or` (`or-main`).
 2. **Tokens:** create `demo-svc` and copy the `r0-sk-...` token into `T` (it is shown once).
@@ -168,22 +168,20 @@ The gateway (`router0-gateway`) serves `POST /mcp` (MCP, Streamable HTTP, JSON o
 
 ### Sign-in and identity via Zer0
 
-router0 implements the agent side of the Zer0 identity contract (v1). Everything is off until `ROUTER0_ZER0_ISSUER` is set.
+router0 implements the agent side of the Zer0 identity contract (v1). "Sign in with Google" via Zer0 is the only dashboard sign-in (there is no email/password login, registration or invite), and every `/mcp` tool call needs a valid `X-Zer0-Identity`. The gateway refuses to start unless the issuer, client id, client secret, tenant map and dashboard URL are all set.
 
 | Variable (gateway) | Meaning |
 |---|---|
 | `ROUTER0_ZER0_ISSUER` | Zer0's public base URL (OIDC issuer). Discovery and JWKS are read from it (JWKS cached 1 h, refetched once on an unknown `kid`). |
-| `ROUTER0_ZER0_CLIENT_ID` / `ROUTER0_ZER0_CLIENT_SECRET` | router0's OIDC client at Zer0 (`client_id` = `router0`). With the issuer they turn on "Sign in with Google". |
+| `ROUTER0_ZER0_CLIENT_ID` / `ROUTER0_ZER0_CLIENT_SECRET` | router0's OIDC client at Zer0 (`client_id` = `router0`). |
 | `ROUTER0_ZER0_TENANT_ORGS` | Zer0 tenant to router0 org, e.g. `smalltech=<org uuid>` (comma-separated for more). |
 | `ROUTER0_DASHBOARD_URL` | The dashboard's public URL; the OIDC redirect URI is this plus `/auth/zer0/callback` (override: `ROUTER0_ZER0_REDIRECT_URL`). |
-| `ROUTER0_REQUIRE_IDENTITY` | `true`: `/mcp` tool calls without a valid `X-Zer0-Identity` are refused. Default `false`. |
-| `ROUTER0_LEGACY_LOGIN` | `true`: keep email/password login (and invite registration) while Zer0 sign-in is on. Default `false`. |
 
-**Dashboard sign-in.** With issuer, client id, client secret and a redirect URI set, the login page shows "Sign in with Google". The gateway builds the authorization request (code + PKCE S256, `state`, `nonce`, `tenant` when exactly one is mapped), Zer0 redirects to the dashboard's `/auth/zer0/callback`, and the gateway redeems the code server-side with the client secret and verifies the ID token (signature, `iss`, `aud` = client id, `exp`/`iat` with 60 s skew, `nonce`, `email_verified`). The tenant must be in `ROUTER0_ZER0_TENANT_ORGS`. router0 then finds the user by (tenant, Zer0 `sub`), else by verified email (and links it), else creates it without a password, puts it in the mapped org and issues router0's own session (the same JWT and refresh cookie as password login). Logout ends the router0 session only.
+**Dashboard sign-in.** The login page shows only "Sign in with Google". The gateway builds the authorization request (code + PKCE S256, `state`, `nonce`, `tenant` when exactly one is mapped), Zer0 redirects to the dashboard's `/auth/zer0/callback`, and the gateway redeems the code server-side with the client secret and verifies the ID token (signature, `iss`, `aud` = client id, `exp`/`iat` with 60 s skew, `nonce`, `email_verified`). The tenant must be in `ROUTER0_ZER0_TENANT_ORGS`. router0 then finds the user by (tenant, Zer0 `sub`), else by verified email (and links it), else creates it without a password, puts it in the mapped org and issues router0's own session (JWT plus refresh cookie). Platform admin is `users.role = 'admin'`, kept across sign-ins and set in the database. Logout ends the router0 session only.
 
-**Role mapping.** router0 org roles: owner and admin can change tokens, keys, routing, aliases and the catalog; member is read-only. Zer0's router0 role maps on every sign-in: `viewer` to member, `editor` to admin, `admin` to admin. An owner stays owner. No role means no access. A user who already belongs to a different router0 org is refused (a router0 user has one org).
+**Role mapping.** router0 org roles: owner and admin can change tokens, keys, routing, aliases and the catalog; member is read-only. Zer0's router0 role maps on every sign-in: `viewer` to member, `editor` to admin, `admin` to admin. An owner stays owner. No role means no access. A user who already belongs to a different router0 org signs in to that org with the role held there (a router0 user has one org).
 
-**MCP.** Zer0 sends `X-Zer0-Identity` with each `/mcp` call (next to the MCP bearer token). router0 verifies it (`aud` = `router0`, `typ` = `zer0-identity`), maps the tenant to an org, which must be `ROUTER0_MCP_ORG`, and needs at least `viewer` (all tools are reads). A refusal is a tool result with `isError: true` and a plain reason. A call without the header works as before unless `ROUTER0_REQUIRE_IDENTITY=true`. Tokens are never logged; `sub`, `tenant`, tool and decision are.
+**MCP.** Zer0 sends `X-Zer0-Identity` with each `/mcp` call (next to the MCP bearer token). router0 verifies it (`aud` = `router0`, `typ` = `zer0-identity`), maps the tenant to an org, which must be `ROUTER0_MCP_ORG`, and needs at least `viewer` (all tools are reads). A refusal is a tool result with `isError: true` and a plain reason; a call without the header is refused. Tokens are never logged; `sub`, `tenant`, tool and decision are.
 
 **Register at Zer0:** client `router0`, redirect URI `<dashboard URL>/auth/zer0/callback` (production: the value of `ROUTER0_DASHBOARD_URL` plus that path, e.g. `https://router0.smalltech.in/auth/zer0/callback`; locally `http://localhost:3000/auth/zer0/callback`).
 
