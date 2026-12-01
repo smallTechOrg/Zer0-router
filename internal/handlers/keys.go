@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -444,25 +443,23 @@ func (h *KeysHandler) addUsage(kj *keyJSON, k *keys.ProviderKey, u *keys.Usage) 
 	kj.Balance = bj
 }
 
-// maxBudgetUSD is the largest value a NUMERIC(12,4) budget column holds.
-const maxBudgetUSD = 99999999.9999
-
 // parseBudget validates a monthly_budget_usd JSON value: null (nil budget), 0,
-// or 0.0001..99999999.9999, rounded to the column's 4 decimals. A non-empty
-// msg is the 422 message.
+// or 0.0001..99999999.9999, rounded to the column's 4 decimals
+// (keys.NormalizeBudget). A non-empty msg is the 422 message.
 func parseBudget(v json.RawMessage) (budget *float64, msg string) {
 	if string(v) == "null" {
 		return nil, ""
 	}
 	var b float64
-	if err := json.Unmarshal(v, &b); err != nil || b < 0 || b > maxBudgetUSD {
+	if err := json.Unmarshal(v, &b); err != nil {
 		return nil, "monthly_budget_usd must be a number from 0 to 99999999.9999, or null"
 	}
-	// Store what the column keeps, and refuse a positive amount that would
-	// silently round to a $0 budget.
-	rounded := math.Round(b*1e4) / 1e4
-	if b > 0 && rounded == 0 {
+	rounded, err := keys.NormalizeBudget(b)
+	switch {
+	case errors.Is(err, keys.ErrBudgetTooSmall):
 		return nil, "monthly_budget_usd must be 0 or at least 0.0001"
+	case err != nil:
+		return nil, "monthly_budget_usd must be a number from 0 to 99999999.9999, or null"
 	}
 	return &rounded, ""
 }

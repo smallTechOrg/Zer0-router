@@ -67,19 +67,31 @@ func (r *Repository) AliasTarget(ctx context.Context, orgID, alias string) (stri
 // target), ErrAliasShadows (alias equals a chat model's canonical name or
 // provider id in the org catalog), ErrAliasExists. createdBy may be "".
 func (r *Repository) CreateAlias(ctx context.Context, orgID, alias, target, createdBy string) (*Alias, error) {
+	a, _, err := r.putAlias(ctx, orgID, alias, target, createdBy, false)
+	return a, err
+}
+
+// UpsertAlias is CreateAlias that repoints an existing alias instead of
+// failing with ErrAliasExists. previous is the alias's old target ("" if it
+// is new). The same validation applies.
+func (r *Repository) UpsertAlias(ctx context.Context, orgID, alias, target, createdBy string) (a *Alias, previous string, err error) {
+	return r.putAlias(ctx, orgID, alias, target, createdBy, true)
+}
+
+func (r *Repository) putAlias(ctx context.Context, orgID, alias, target, createdBy string, replace bool) (*Alias, string, error) {
 	alias = NormalizeAlias(alias)
 	if !aliasNameRe.MatchString(alias) || strings.TrimSpace(target) == "" {
-		return nil, ErrAliasInvalid
+		return nil, "", ErrAliasInvalid
 	}
 	canonical := Canonicalize("", target)
 	if canonical == alias {
-		return nil, ErrAliasInvalid // alias of itself
+		return nil, "", ErrAliasInvalid // alias of itself
 	}
 	// Chains are not resolved (one level): refuse a target that is itself an alias.
 	if t, err := r.AliasTarget(ctx, orgID, canonical); err != nil {
-		return nil, err
+		return nil, "", err
 	} else if t != "" {
-		return nil, ErrAliasInvalid
+		return nil, "", ErrAliasInvalid
 	}
 	var shadows bool
 	if err := r.pool.QueryRow(ctx, `
@@ -87,27 +99,39 @@ SELECT EXISTS (SELECT 1 FROM org_model_catalog
   WHERE org_id=$1 AND kind='chat'
     AND (canonical_model=$2 OR canonical_model=$3 OR lower(provider_model_id)=$2))`,
 		orgID, alias, Canonicalize("", alias)).Scan(&shadows); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if shadows {
-		return nil, ErrAliasShadows
+		return nil, "", ErrAliasShadows
 	}
 	var cb any
 	if createdBy != "" {
 		cb = createdBy
 	}
+	previous := ""
+	if replace {
+		p, err := r.AliasTarget(ctx, orgID, alias)
+		if err != nil {
+			return nil, "", err
+		}
+		previous = p
+	}
+	onConflict := ""
+	if replace {
+		onConflict = ` ON CONFLICT (org_id, alias) DO UPDATE SET canonical_model = EXCLUDED.canonical_model`
+	}
 	a := &Alias{Alias: alias, CanonicalModel: canonical}
 	err := r.pool.QueryRow(ctx, `
-INSERT INTO org_model_aliases (org_id, alias, canonical_model, created_by) VALUES ($1,$2,$3,$4)
+INSERT INTO org_model_aliases (org_id, alias, canonical_model, created_by) VALUES ($1,$2,$3,$4)`+onConflict+`
 RETURNING created_at`, orgID, alias, canonical, cb).Scan(&a.CreatedAt)
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && pe.Code == "23505" {
-		return nil, ErrAliasExists
+		return nil, "", ErrAliasExists
 	}
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return a, nil
+	return a, previous, nil
 }
 
 // DeleteAlias removes an alias; ErrAliasNotFound if absent.

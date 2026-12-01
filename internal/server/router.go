@@ -200,8 +200,10 @@ func Build(d Deps) *App {
 		r.Post("/v1/chat/completions", inferenceHandler.ChatCompletions)
 	})
 
-	// MCP (read-only, for the Zer0 master agent). Own bearer token, bound to one org;
-	// with no token configured it is disabled and answers 401.
+	// MCP (for the Zer0 master agent): reads for any Zer0 router0 role, org-admin
+	// writes for Zer0 admins. Own bearer token, bound to one org; with no token
+	// configured it is disabled and answers 401. Writes reuse the dashboard API's
+	// repositories (same token repo as the verifier, so revocation evicts its cache).
 	mcpCfg := mcp.Config{}
 	if d.MCP != nil {
 		mcpCfg = *d.MCP
@@ -217,7 +219,15 @@ func Build(d Deps) *App {
 		slog.Error("mcp: disabled, ROUTER0_MCP_ORG missing")
 		mcpCfg.Tokens = nil
 	}
-	r.Method(http.MethodPost, "/mcp", mcp.New(mcpCfg, mcp.NewPGStore(pool, catalogRepo, keyRepo)))
+	mcpServer := mcp.New(mcpCfg, mcp.NewPGStore(pool, catalogRepo, keyRepo)).WithWriter(mcp.NewPGWriter(pool, mcp.WriteDeps{
+		Tokens:       tokenRepo,
+		TokenBudgets: tokenBudgets,
+		Keys:         keyRepo,
+		Priority:     keysHandler.Priority(),
+		KeyState:     keyStates,
+		Catalog:      catalogRepo,
+	}))
+	r.Method(http.MethodPost, "/mcp", mcpServer)
 	r.Get("/mcp", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Allow", "POST")
 		w.WriteHeader(http.StatusMethodNotAllowed)
