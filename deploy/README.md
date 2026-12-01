@@ -63,14 +63,14 @@ both URLs in the run summary.
   `ROUTER0_MCP_ORG` the endpoint stays disabled (401). Read the token with
   `gcloud secrets versions access latest --secret router0-mcp-token` and give it to Zer0.
   MCP results link to the dashboard: the gateway gets `ROUTER0_DASHBOARD_URL` from the optional repo variable
-  of the same name (the dashboard's custom domain, already used for `NEXTAUTH_URL`); when the variable is unset
-  the workflow passes the dashboard's stable `run.app` URL instead, so nothing needs to be configured.
+  of the same name (the dashboard's domain, also used for `NEXTAUTH_URL`); unset = `https://router0.smalltech.in`.
+  The gateway's public URL is `ROUTER0_GATEWAY_URL` (unset = `https://api.router0.smalltech.in`). Both services are
+  deployed with `--no-default-url`: there is no `run.app` URL, only the domains.
 
 - **Zer0 identity (optional).** Off unless repo variable `ROUTER0_ZER0_ISSUER` is set, so the deploy works without it.
   1. Register router0 at Zer0 as OIDC client `router0` with redirect URI
      `<dashboard URL>/auth/zer0/callback`: the `ROUTER0_DASHBOARD_URL` repo variable plus that path
-     (e.g. `https://router0.smalltech.in/auth/zer0/callback`), or, without the variable,
-     `https://router0-dashboard-<project number>.<region>.run.app/auth/zer0/callback`.
+     (default `https://router0.smalltech.in/auth/zer0/callback`).
   2. Store the client secret Zer0 issues **before** setting the issuer variable (the deploy mounts it as
      `ROUTER0_ZER0_CLIENT_SECRET`): rerun the bootstrap with `ZER0_CLIENT_SECRET=...` (plus optional
      `ZER0_ISSUER`, `ZER0_CLIENT_ID`, `ZER0_TENANT_ORGS`, which it sets as repo variables), or
