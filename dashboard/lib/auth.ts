@@ -1,5 +1,6 @@
 import type { NextAuthOptions } from 'next-auth';
 import CredentialsProvider from 'next-auth/providers/credentials';
+import { IDENTITY_PROVIDER_ID, exchangeAtGateway } from './identity';
 
 const ROUTER_BASE = process.env.ROUTER_BASE_URL || 'http://localhost:8080';
 
@@ -15,6 +16,20 @@ async function refreshAccessToken(refreshToken: string) {
   } catch {
     return null;
   }
+}
+
+// Maps a gateway login response (/auth/login or /auth/zer0/exchange) to the NextAuth user.
+function sessionUser(data: any) {
+  return {
+    id: data.user.id,
+    email: data.user.email,
+    name: data.user.email,
+    role: data.user.role,
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token,
+    // store expiry so jwt callback knows when to refresh (23h to refresh 1h before actual expiry)
+    accessTokenExpires: Date.now() + 23 * 60 * 60 * 1000,
+  };
 }
 
 export const authOptions: NextAuthOptions = {
@@ -34,20 +49,27 @@ export const authOptions: NextAuthOptions = {
             body: JSON.stringify({ email: credentials.email, password: credentials.password }),
           });
           if (!res.ok) return null;
-          const data = await res.json();
-          return {
-            id: data.user.id,
-            email: data.user.email,
-            name: data.user.email,
-            role: data.user.role,
-            accessToken: data.access_token,
-            refreshToken: data.refresh_token,
-            // store expiry so jwt callback knows when to refresh (23h to refresh 1h before actual expiry)
-            accessTokenExpires: Date.now() + 23 * 60 * 60 * 1000,
-          };
+          return sessionUser(await res.json());
         } catch {
           return null;
         }
+      },
+    }),
+    // Sign in with Google via Zer0: the callback page passes code, state and the sealed flow;
+    // the gateway redeems the code and returns router0's own session (lib/identity.ts).
+    CredentialsProvider({
+      id: IDENTITY_PROVIDER_ID,
+      name: 'Google',
+      credentials: {
+        code: { label: 'code', type: 'text' },
+        state: { label: 'state', type: 'text' },
+        flow: { label: 'flow', type: 'text' },
+      },
+      async authorize(credentials) {
+        if (!credentials?.code || !credentials?.state || !credentials?.flow) return null;
+        // Errors propagate as the signIn() result's error message.
+        const data = await exchangeAtGateway(ROUTER_BASE, credentials.code, credentials.state, credentials.flow);
+        return sessionUser(data);
       },
     }),
   ],

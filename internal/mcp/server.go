@@ -15,6 +15,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/zer0-router/zer0/internal/zer0"
 )
 
 const (
@@ -33,6 +35,10 @@ type Config struct {
 	// DashboardURL is the dashboard's public base URL (e.g. https://router0.example.com).
 	// When set, every tool result carries an absolute `url` to the matching page.
 	DashboardURL string
+	// Identity checks the X-Zer0-Identity header on tool calls (Zer0 identity
+	// contract A). nil = Zer0 not configured: calls without the header behave as
+	// before, calls with one are refused (they cannot be verified).
+	Identity *zer0.Gate
 }
 
 // ConfigFromEnv reads ROUTER0_MCP_TOKEN (comma-separated), ROUTER0_MCP_ORG and the
@@ -196,6 +202,12 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request, req rpcRequest) {
 	}
 	if t == nil {
 		writeRPCError(w, http.StatusOK, req.ID, -32602, "unknown tool: "+p.Name)
+		return
+	}
+	// Every tool is read-only, so each needs at least the Zer0 role viewer.
+	// A refusal is a tool result (isError), not a JSON-RPC error.
+	if d := s.cfg.Identity.Check(r.Context(), r.Header.Get(zer0.HeaderName), t.Name, zer0.RoleViewer); !d.Allowed {
+		s.result(w, req.ID, map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": d.Reason}}})
 		return
 	}
 	out, err := t.Run(r.Context(), s.cfg.OrgID, p.Arguments)

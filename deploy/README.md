@@ -30,7 +30,7 @@ CLOUDSQL_INSTANCE=<project>:us-central1:<instance> ./deploy/gcp-bootstrap.sh
 The script is idempotent. It enables APIs, creates the Artifact Registry repo,
 the deploy/runtime service accounts, the Secret Manager secrets (`router0-aes-key`,
 `router0-jwt-secret`, `router0-nextauth-secret`, `router0-admin-password`,
-`router0-database-url`, `router0-mcp-token`), the GitHub OIDC trust, and sets the repository variables
+`router0-database-url`, `router0-mcp-token`, and `router0-zer0-client-secret` when `ZER0_CLIENT_SECRET` is given), the GitHub OIDC trust, and sets the repository variables
 the workflow reads. Existing secrets are never overwritten: **do not rotate
 `router0-aes-key`** unless you are happy to lose every stored provider key
 (they are AES-GCM encrypted with it).
@@ -65,6 +65,25 @@ both URLs in the run summary.
   MCP results link to the dashboard: the gateway gets `ROUTER0_DASHBOARD_URL` from the optional repo variable
   of the same name (the dashboard's custom domain, already used for `NEXTAUTH_URL`); when the variable is unset
   the workflow passes the dashboard's stable `run.app` URL instead, so nothing needs to be configured.
+
+- **Zer0 identity (optional).** Off unless repo variable `ROUTER0_ZER0_ISSUER` is set, so the deploy works without it.
+  1. Register router0 at Zer0 as OIDC client `router0` with redirect URI
+     `<dashboard URL>/auth/zer0/callback`: the `ROUTER0_DASHBOARD_URL` repo variable plus that path
+     (e.g. `https://router0.smalltech.in/auth/zer0/callback`), or, without the variable,
+     `https://router0-dashboard-<project number>.<region>.run.app/auth/zer0/callback`.
+  2. Store the client secret Zer0 issues **before** setting the issuer variable (the deploy mounts it as
+     `ROUTER0_ZER0_CLIENT_SECRET`): rerun the bootstrap with `ZER0_CLIENT_SECRET=...` (plus optional
+     `ZER0_ISSUER`, `ZER0_CLIENT_ID`, `ZER0_TENANT_ORGS`, which it sets as repo variables), or
+     `printf %s "$SECRET" | gcloud secrets create router0-zer0-client-secret --data-file=-` and grant the runtime SA
+     `roles/secretmanager.secretAccessor` on it.
+  3. Repo variables (non-secret): `ROUTER0_ZER0_ISSUER` (Zer0's public URL), `ROUTER0_ZER0_CLIENT_ID` (default
+     `router0`), `ROUTER0_ZER0_TENANT_ORGS` (`smalltech=<org uuid>`; for MCP it must map to `ROUTER0_MCP_ORG`),
+     optional `ROUTER0_REQUIRE_IDENTITY` (`true` refuses `/mcp` calls without `X-Zer0-Identity`) and
+     `ROUTER0_LEGACY_LOGIN` (`true` keeps email/password login as a break-glass path).
+  With the issuer set, the dashboard login is "Sign in with Google" via Zer0, and email/password login is
+  closed unless `ROUTER0_LEGACY_LOGIN=true`. Make sure the people who need access (including the platform
+  admin, if it should keep signing in) have a router0 role in Zer0, and that their router0 user is in the
+  mapped org: a user in another org is refused.
 
 ## First login
 

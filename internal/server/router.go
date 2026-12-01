@@ -29,6 +29,7 @@ import (
 	"github.com/zer0-router/zer0/internal/providers"
 	"github.com/zer0-router/zer0/internal/routing"
 	"github.com/zer0-router/zer0/internal/tokens"
+	"github.com/zer0-router/zer0/internal/zer0"
 )
 
 // Deps are the injectable inputs of the server. Provider base URLs are read by
@@ -50,6 +51,9 @@ type Deps struct {
 	Balance balance.Options
 	// MCP overrides the MCP server config; nil reads ROUTER0_MCP_TOKEN / ROUTER0_MCP_ORG.
 	MCP *mcp.Config
+	// Zer0 overrides the Zer0 identity config; nil reads ROUTER0_ZER0_* / ROUTER0_REQUIRE_IDENTITY /
+	// ROUTER0_LEGACY_LOGIN. The MCP identity gate is always built from it (also when MCP is overridden).
+	Zer0 *zer0.Config
 }
 
 // App is a built gateway: the HTTP handler plus the components main needs for
@@ -89,7 +93,33 @@ func Build(d Deps) *App {
 	modelRegistry := models.NewRegistry(pool)
 	legacyDiscovery := models.NewDiscoveryJob(pool)
 
-	authHandler := handlers.NewAuthHandler(pool, d.JWTSecret)
+	// Zer0 identity (contract v1): MCP X-Zer0-Identity checks and dashboard sign-in.
+	var zcfg zer0.Config
+	if d.Zer0 != nil {
+		zcfg = *d.Zer0
+	} else {
+		c, err := zer0.ConfigFromEnv(os.Getenv)
+		if err != nil {
+			slog.Error("zer0: identity disabled, bad config", "error", err)
+		}
+		zcfg = c
+	}
+	var zprov *zer0.Provider
+	if zcfg.Issuer != "" {
+		zprov = zer0.NewProvider(zcfg.Issuer, nil)
+	}
+	if zcfg.Issuer != "" && !zcfg.WebEnabled() {
+		slog.Info("zer0: web sign-in off (needs ROUTER0_ZER0_CLIENT_ID, ROUTER0_ZER0_CLIENT_SECRET and ROUTER0_DASHBOARD_URL or ROUTER0_ZER0_REDIRECT_URL)")
+	}
+	slog.Info("zer0: identity config", "issuer", zcfg.Issuer, "web_sign_in", zcfg.WebEnabled(), "legacy_login", zcfg.LegacyLoginAllowed(),
+		"require_identity", zcfg.RequireIdentity, "tenants", len(zcfg.TenantOrgs), "redirect_uri", zcfg.RedirectURL)
+
+	authHandler := handlers.NewAuthHandler(pool, d.JWTSecret).WithPasswordLogin(zcfg.LegacyLoginAllowed())
+	var webProv *zer0.Provider
+	if zcfg.WebEnabled() {
+		webProv = zprov
+	}
+	zer0Auth := handlers.NewZer0AuthHandler(pool, authHandler, zcfg, webProv)
 	tokenBudgets := tokens.NewBudgetGuard(pool, 0)
 	tokensHandler := handlers.NewTokensHandler(tokenRepo).WithBudgetGuard(tokenBudgets)
 	adminHandler := handlers.NewAdminHandler(pool, modelRegistry, legacyDiscovery)
@@ -160,6 +190,10 @@ func Build(d Deps) *App {
 	r.Post("/auth/logout", authHandler.Logout)
 	r.Post("/auth/refresh", authHandler.Refresh)
 	r.With(jwt).Get("/auth/me", authHandler.Me)
+	// Sign in with Google via Zer0 (the dashboard's /auth/zer0/callback page posts to /exchange).
+	r.Get("/auth/config", zer0Auth.Config)
+	r.Post("/auth/zer0/start", zer0Auth.Start)
+	r.Post("/auth/zer0/exchange", zer0Auth.Exchange)
 
 	// Inference (service tokens)
 	r.Group(func(r chi.Router) {
@@ -177,6 +211,9 @@ func Build(d Deps) *App {
 		slog.Error("mcp: disabled", "error", err)
 	} else {
 		mcpCfg = c
+	}
+	if mcpCfg.Identity == nil {
+		mcpCfg.Identity = &zer0.Gate{Provider: zprov, Config: zcfg, OrgID: mcpCfg.OrgID}
 	}
 	if len(mcpCfg.Tokens) > 0 && mcpCfg.OrgID == "" {
 		slog.Error("mcp: disabled, ROUTER0_MCP_ORG missing")

@@ -17,6 +17,10 @@
 #           ADMIN_PASSWORD (generated + printed once if unset), DB_NAME (router0),
 #           DB_MAX_CONNS (1: gateway connection-pool cap, for small shared instances),
 #           VPC_SUBNET (defaults to the instance's private network name).
+# Optional Zer0 identity (Sign in with Google via Zer0, X-Zer0-Identity on /mcp):
+#           ZER0_CLIENT_SECRET (router0's client secret from Zer0 -> secret router0-zer0-client-secret),
+#           ZER0_ISSUER, ZER0_CLIENT_ID (router0), ZER0_TENANT_ORGS (smalltech=<org uuid>)
+#           -> repository variables ROUTER0_ZER0_ISSUER / _CLIENT_ID / _TENANT_ORGS.
 set -euo pipefail
 
 : "${PROJECT_ID:?set PROJECT_ID}"
@@ -102,6 +106,11 @@ create_secret router0-nextauth-secret "$(openssl rand -base64 32 | tr -d '\n')"
 create_secret router0-admin-password "${ADMIN_PASSWORD:-unused-existing}"
 # Bearer token for the read-only /mcp endpoint (Zer0). Inert until repo variable ROUTER0_MCP_ORG is set.
 create_secret router0-mcp-token "r0-mcp-$(openssl rand -hex 24)"
+# Zer0 OIDC client secret (issued by Zer0). Only created when provided; the deploy mounts it
+# only while repo variable ROUTER0_ZER0_ISSUER is set. Rotate with `gcloud secrets versions add`.
+if [ -n "${ZER0_CLIENT_SECRET:-}" ]; then
+  create_secret router0-zer0-client-secret "$ZER0_CLIENT_SECRET"
+fi
 
 if [ -n "${CLOUDSQL_INSTANCE:-}" ]; then
   say "Cloud SQL: database + user on ${CLOUDSQL_INSTANCE}"
@@ -131,7 +140,9 @@ else
 fi
 
 say "Runtime SA may read the secrets"
-for s in router0-aes-key router0-jwt-secret router0-nextauth-secret router0-admin-password router0-database-url router0-mcp-token; do
+RUNTIME_SECRETS=(router0-aes-key router0-jwt-secret router0-nextauth-secret router0-admin-password router0-database-url router0-mcp-token)
+secret_exists router0-zer0-client-secret && RUNTIME_SECRETS+=(router0-zer0-client-secret)
+for s in "${RUNTIME_SECRETS[@]}"; do
   g secrets add-iam-policy-binding "$s" --member "serviceAccount:${RUNTIME_SA}" \
     --role roles/secretmanager.secretAccessor >/dev/null
 done
@@ -178,6 +189,11 @@ setvar GCP_VPC_NETWORK "$VPC_NETWORK"
 setvar GCP_VPC_SUBNET "$VPC_SUBNET_NAME"
 setvar ROUTER0_ADMIN_EMAIL "$ADMIN_EMAIL"
 setvar ROUTER0_DB_MAX_CONNS "${DB_MAX_CONNS:-1}"
+# Zer0 (non-secret settings), only when given; ROUTER0_REQUIRE_IDENTITY / ROUTER0_LEGACY_LOGIN
+# are left to `gh variable set` (both default to false).
+[ -n "${ZER0_ISSUER:-}" ] && setvar ROUTER0_ZER0_ISSUER "$ZER0_ISSUER"
+[ -n "${ZER0_CLIENT_ID:-}" ] && setvar ROUTER0_ZER0_CLIENT_ID "$ZER0_CLIENT_ID"
+[ -n "${ZER0_TENANT_ORGS:-}" ] && setvar ROUTER0_ZER0_TENANT_ORGS "$ZER0_TENANT_ORGS"
 
 say "Done"
 if [ -n "$GENERATED_ADMIN_PASSWORD" ]; then
