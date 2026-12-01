@@ -64,8 +64,14 @@ jobs:
           cache-to: type=gha,mode=max,scope=gateway
 
       - name: Deploy gateway to Cloud Run
+        env:
+          CUSTOM_DASH_URL: ${{ vars.ROUTER0_DASHBOARD_URL }}   # optional
         run: |
           set -euo pipefail
+          # Dashboard base URL for the links in MCP tool results: the custom domain when the
+          # optional repo variable ROUTER0_DASHBOARD_URL is set, else the dashboard's stable
+          # run.app URL (same rule as the dashboard deploy step below).
+          DASH_URL="${CUSTOM_DASH_URL:-https://${DASHBOARD_SERVICE}-${PROJECT_NUMBER}.${REGION}.run.app}"
           args=(
             --image "${REGISTRY}/gateway:${GITHUB_SHA}"
             --region "${REGION}"
@@ -77,7 +83,7 @@ jobs:
             --concurrency 80
             --memory 512Mi
             --timeout 900                # long streaming completions
-            --set-env-vars "LOG_LEVEL=info,ADMIN_EMAIL=${ADMIN_EMAIL},DB_MAX_CONNS=${DB_MAX_CONNS:-1},ROUTER0_RECORDER_SYNC=true,ROUTER0_MCP_ORG=${MCP_ORG}"
+            --set-env-vars "LOG_LEVEL=info,ADMIN_EMAIL=${ADMIN_EMAIL},DB_MAX_CONNS=${DB_MAX_CONNS:-1},ROUTER0_RECORDER_SYNC=true,ROUTER0_MCP_ORG=${MCP_ORG},ROUTER0_DASHBOARD_URL=${DASH_URL%/}"
             --set-secrets "DATABASE_URL=router0-database-url:latest,AES_KEY=router0-aes-key:latest,JWT_SECRET=router0-jwt-secret:latest,ADMIN_PASSWORD=router0-admin-password:latest,ROUTER0_MCP_TOKEN=router0-mcp-token:latest"
             --quiet
           )

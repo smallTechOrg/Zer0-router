@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -18,7 +20,78 @@ type Store interface {
 	// Keys returns each provider key's non-secret state (never key material).
 	Keys(ctx context.Context, orgID string) ([]KeyInfo, error)
 	// Usage aggregates request_metadata in [from, to) grouped by "model", "token" or "provider".
-	Usage(ctx context.Context, orgID string, from, to time.Time, groupBy string, limit int) (UsageResult, error)
+	Usage(ctx context.Context, orgID string, from, to time.Time, groupBy string, f UsageFilter, limit int) (UsageResult, error)
+	// UsageSeries aggregates request_metadata in [from, to) into UTC "hour" or "day" buckets (only non-empty ones).
+	UsageSeries(ctx context.Context, orgID string, from, to time.Time, bucket string, f UsageFilter) ([]UsageBucket, error)
+	// Reliability summarises errors, failovers and latency in [from, to) from the request log.
+	Reliability(ctx context.Context, orgID string, from, to time.Time, limit int) (ReliabilityResult, error)
+	// KeyBurn returns, per provider key id, the estimated cost of successful requests in [from, to).
+	KeyBurn(ctx context.Context, orgID string, from, to time.Time) (map[string]KeyBurn, error)
+}
+
+// UsageFilter narrows usage queries; empty fields do not filter.
+type UsageFilter struct {
+	Token    string // service-token name
+	Model    string // canonical model
+	Provider string
+}
+
+type UsageBucket struct {
+	Start time.Time
+	UsageRow
+}
+
+// KeyBurn is one key's recent estimated spend.
+type KeyBurn struct {
+	CostUSD float64
+	First   time.Time // first counted request in the window
+}
+
+// Latency holds percentiles in milliseconds.
+type Latency struct {
+	P50 int64 `json:"p50"`
+	P90 int64 `json:"p90"`
+	P95 int64 `json:"p95"`
+	P99 int64 `json:"p99"`
+}
+
+type ReliabilitySummary struct {
+	Requests            int64    `json:"requests"`
+	Errors              int64    `json:"errors"`
+	ErrorRate           float64  `json:"error_rate"`
+	FailoverRequests    int64    `json:"failover_requests"`
+	RecoveredByFailover int64    `json:"recovered_by_failover"`
+	FailedAfterFailover int64    `json:"failed_after_failover"`
+	SuccessLatencyMs    *Latency `json:"success_latency_ms"`
+}
+
+type FinalError struct {
+	ErrorCode  string `json:"error_code"`
+	HTTPStatus int    `json:"http_status,omitempty"`
+	Count      int64  `json:"count"`
+}
+
+type ProviderReliability struct {
+	Provider         string   `json:"provider"`
+	AttemptsOK       int64    `json:"attempts_ok"`
+	AttemptsError    int64    `json:"attempts_error"`
+	AttemptsSkipped  int64    `json:"attempts_skipped"`
+	SuccessLatencyMs *Latency `json:"success_latency_ms"`
+}
+
+type AttemptFailure struct {
+	Provider  string `json:"provider"`
+	Outcome   string `json:"outcome"`    // error | skipped
+	ErrorType string `json:"error_type"` // error class for errors, skip reason for skipped
+	Count     int64  `json:"count"`
+}
+
+type ReliabilityResult struct {
+	Summary     ReliabilitySummary
+	FinalErrors []FinalError
+	Providers   []ProviderReliability
+	Failures    []AttemptFailure
+	Truncated   bool
 }
 
 type ModelInfo struct {
@@ -28,6 +101,7 @@ type ModelInfo struct {
 }
 
 type KeyInfo struct {
+	ID               string   `json:"-"` // internal join key, never returned
 	Provider         string   `json:"provider"`
 	Label            string   `json:"label"`
 	Status           string   `json:"status"`
@@ -82,17 +156,265 @@ func failed(name string, err error) error {
 }
 
 const (
-	maxModels   = 200
-	maxUsageRow = 100
+	maxModels      = 200
+	maxUsageRow    = 100
+	maxKeys        = 200
+	maxSpanDays    = 92  // longest custom range
+	maxHourlySpan  = 7   // days; hourly buckets only up to this span
+	autoHourlySpan = 48  // hours; bucket=auto picks hourly up to this span
+	maxFilterLen   = 200 // token/model/provider filter length
+	burnWindowDays = 7   // run-out estimate looks at this many days of spend
+	maxReliability = 50
 )
 
-func buildTools(st Store) []tool {
+// now is the clock (replaced in tests).
+var now = func() time.Time { return time.Now().UTC() }
+
+// Dashboard pages a result can link to (routes under dashboard/app/dashboard).
+const (
+	pageUsage     = "/dashboard/costs"
+	pageTokens    = "/dashboard/tokens"
+	pageProviders = "/dashboard/keys"
+	pageModels    = "/dashboard/catalog"
+	pageRequests  = "/dashboard/requests"
+)
+
+// links builds absolute dashboard URLs; the zero value yields none.
+type links struct{ base string }
+
+// newLinks accepts an absolute http(s) base URL; anything else disables links.
+func newLinks(raw string) links {
+	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	if raw == "" {
+		return links{}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+		slog.Warn("mcp: ROUTER0_DASHBOARD_URL is not an absolute http(s) URL; results will carry no dashboard links")
+		return links{}
+	}
+	return links{base: raw}
+}
+
+// add sets out[key] to the absolute URL of page when a dashboard URL is configured.
+func (l links) add(out map[string]any, key, page string) map[string]any {
+	if l.base != "" {
+		out[key] = l.base + page
+	}
+	return out
+}
+
+const linkNote = " The result includes `url`, a link to the matching router0 dashboard page; share it so people can look for themselves."
+
+// windowArgs are the shared time-window arguments.
+type windowArgs struct {
+	Period string `json:"period"`
+	From   string `json:"from"`
+	To     string `json:"to"`
+}
+
+func windowProps(props map[string]any) map[string]any {
+	props["period"] = map[string]any{
+		"type": "string", "enum": []string{"today", "7d", "30d", "this_month", "last_month"},
+		"description": "Named time window (UTC). Default 30d. Do not combine with from/to.",
+	}
+	props["from"] = map[string]any{
+		"type":        "string",
+		"description": fmt.Sprintf("Custom range start (UTC): YYYY-MM-DD or RFC 3339, e.g. 2026-11-01 or 2026-11-01T09:00:00Z. Use instead of period. Max range %d days.", maxSpanDays),
+	}
+	props["to"] = map[string]any{
+		"type":        "string",
+		"description": "Custom range end (UTC), needs from. A plain date includes that whole day; an RFC 3339 time is exclusive. Default: now.",
+	}
+	return props
+}
+
+func parseTime(field, s string) (t time.Time, dateOnly bool, err error) {
+	if t, e := time.Parse("2006-01-02", s); e == nil {
+		return t, true, nil
+	}
+	if t, e := time.Parse(time.RFC3339, s); e == nil {
+		return t.UTC(), false, nil
+	}
+	return time.Time{}, false, userError(field + " must be a date (YYYY-MM-DD) or an RFC 3339 time (2026-11-01T09:00:00Z)")
+}
+
+// resolveWindow turns period or from/to into [from, to) in UTC plus a label.
+func resolveWindow(a windowArgs, now time.Time) (time.Time, time.Time, string, error) {
+	a.From, a.To = strings.TrimSpace(a.From), strings.TrimSpace(a.To)
+	if a.From == "" && a.To == "" {
+		if a.Period == "" {
+			a.Period = "30d"
+		}
+		from, to, err := period(a.Period, now)
+		return from, to, a.Period, err
+	}
+	var zero time.Time
+	if a.Period != "" {
+		return zero, zero, "", userError("use either period or from/to, not both")
+	}
+	if a.From == "" {
+		return zero, zero, "", userError("to needs from")
+	}
+	from, _, err := parseTime("from", a.From)
+	if err != nil {
+		return zero, zero, "", err
+	}
+	to := now
+	if a.To != "" {
+		t, dateOnly, err := parseTime("to", a.To)
+		if err != nil {
+			return zero, zero, "", err
+		}
+		if dateOnly {
+			t = t.AddDate(0, 0, 1) // a plain date includes that day
+		}
+		if !from.Before(t) {
+			return zero, zero, "", userError("from must be before to")
+		}
+		if t.Before(to) {
+			to = t
+		}
+	}
+	if !from.Before(to) {
+		return zero, zero, "", userError("from must be in the past")
+	}
+	if to.Sub(from) > maxSpanDays*24*time.Hour {
+		return zero, zero, "", userError(fmt.Sprintf("range too long: at most %d days between from and to", maxSpanDays))
+	}
+	return from, to, "custom", nil
+}
+
+type filterArgs struct {
+	Token    string `json:"token"`
+	Model    string `json:"model"`
+	Provider string `json:"provider"`
+}
+
+func filterProps(props map[string]any) map[string]any {
+	props["token"] = map[string]any{"type": "string", "description": "Only requests made with this service token, by its exact NAME (the app/team name shown by group_by=token), e.g. 'billing-app'."}
+	props["model"] = map[string]any{"type": "string", "description": "Only this model, by exact canonical name as returned by list_models or group_by=model."}
+	props["provider"] = map[string]any{"type": "string", "description": "Only this provider, e.g. 'openrouter', 'groq', 'anthropic'."}
+	return props
+}
+
+func (a filterArgs) filter() (UsageFilter, error) {
+	f := UsageFilter{Token: strings.TrimSpace(a.Token), Model: strings.TrimSpace(a.Model), Provider: strings.TrimSpace(a.Provider)}
+	if len(f.Token) > maxFilterLen || len(f.Model) > maxFilterLen || len(f.Provider) > maxFilterLen {
+		return UsageFilter{}, userError(fmt.Sprintf("token, model and provider filters are at most %d characters", maxFilterLen))
+	}
+	return f, nil
+}
+
+func (f UsageFilter) asMap() map[string]string {
+	m := map[string]string{}
+	if f.Token != "" {
+		m["token"] = f.Token
+	}
+	if f.Model != "" {
+		m["model"] = f.Model
+	}
+	if f.Provider != "" {
+		m["provider"] = f.Provider
+	}
+	return m
+}
+
+// pickBucket resolves the bucket argument to "hour" or "day" for the span.
+func pickBucket(arg string, span time.Duration) (string, error) {
+	switch arg {
+	case "", "auto":
+		if span <= autoHourlySpan*time.Hour {
+			return "hour", nil
+		}
+		return "day", nil
+	case "day":
+		return "day", nil
+	case "hour":
+		if span > maxHourlySpan*24*time.Hour {
+			return "", userError(fmt.Sprintf("hourly buckets need a range of at most %d days; use bucket=day or a shorter range", maxHourlySpan))
+		}
+		return "hour", nil
+	}
+	return "", userError("bucket must be one of: auto, hour, day")
+}
+
+type seriesPoint struct {
+	Start            string  `json:"start"`
+	Requests         int64   `json:"requests"`
+	Errors           int64   `json:"errors"`
+	InputTokens      int64   `json:"input_tokens"`
+	OutputTokens     int64   `json:"output_tokens"`
+	EstimatedCostUSD float64 `json:"estimated_cost_usd"`
+}
+
+// fillSeries returns one point per bucket in [from, to), zero-filled, oldest first.
+func fillSeries(got []UsageBucket, from, to time.Time, bucket string) []seriesPoint {
+	step := 24 * time.Hour
+	if bucket == "hour" {
+		step = time.Hour
+	}
+	idx := make(map[int64]UsageRow, len(got))
+	for _, b := range got {
+		idx[b.Start.UTC().Truncate(step).Unix()] = b.UsageRow
+	}
+	out := []seriesPoint{}
+	for t := from.UTC().Truncate(step); t.Before(to); t = t.Add(step) {
+		r := idx[t.Unix()]
+		out = append(out, seriesPoint{Start: t.Format(time.RFC3339), Requests: r.Requests, Errors: r.Errors,
+			InputTokens: r.InputTokens, OutputTokens: r.OutputTokens, EstimatedCostUSD: r.EstimatedCostUSD})
+	}
+	return out
+}
+
+// Runout is a key's estimated credit run-out. Always an estimate.
+type Runout struct {
+	Estimate      bool    `json:"estimate"`
+	BurnUSDPerDay float64 `json:"burn_usd_per_day"`
+	BasisDays     float64 `json:"basis_days"`
+	DaysLeft      float64 `json:"days_left"`
+	RunoutDate    string  `json:"runout_date"`
+}
+
+const runoutMethod = "ESTIMATE, not a guarantee: burn_usd_per_day = router0's estimated cost of this key's successful requests over the last 7 days " +
+	"divided by the days covered (basis_days; shorter for a key first used less than 7 days ago, minimum 1); days_left = remaining_usd at balance_polled_at / burn_usd_per_day, " +
+	"counted from that poll. Assumes spend continues at the same rate and ignores top-ups and any spend outside router0. " +
+	"runout_estimate is null when the provider reports no balance (only OpenRouter does) or the key had no spend in the last 7 days."
+
+// estimateRunout is nil unless the key has a live positive-or-zero balance and recent spend.
+func estimateRunout(k KeyInfo, b KeyBurn, at time.Time) *Runout {
+	if k.RemainingUSD == nil || k.BalanceStatus == "error" || b.CostUSD <= 0 {
+		return nil
+	}
+	days := float64(burnWindowDays)
+	if !b.First.IsZero() {
+		days = math.Min(days, math.Max(1, at.Sub(b.First).Hours()/24))
+	}
+	burn := b.CostUSD / days
+	base := at
+	if t, err := time.Parse(time.RFC3339, k.BalancePolledAt); err == nil {
+		base = t
+	}
+	// cap at ten years: avoids duration overflow and false precision
+	left := math.Min(3650, math.Max(0, *k.RemainingUSD)/burn)
+	end := base.Add(time.Duration(left * 24 * float64(time.Hour)))
+	daysLeft := math.Min(3650, math.Max(0, end.Sub(at).Hours()/24))
+	return &Runout{Estimate: true, BurnUSDPerDay: round(burn, 6), BasisDays: round(days, 2),
+		DaysLeft: round(daysLeft, 1), RunoutDate: end.UTC().Format("2006-01-02")}
+}
+
+func round(v float64, places int) float64 {
+	p := math.Pow(10, float64(places))
+	return math.Round(v*p) / p
+}
+
+func buildTools(st Store, ln links) []tool {
 	return []tool{
 		{
 			Name: "list_models",
 			Description: "List the chat models router0 can currently serve for our org (canonical name, the providers behind it, and aliases). " +
 				"Use for 'which models do we have / can we use X through router0'. Use router0 for LLM gateway, model access, usage, spend and credits questions; " +
-				"it knows nothing about documentation (use the docs agent) or other systems. Returns at most 200 models; narrow with `query`.",
+				"it knows nothing about documentation (use the docs agent) or other systems. Returns at most 200 models; narrow with `query`." + linkNote + " (Catalog page.)",
 			InputSchema: obj(map[string]any{
 				"query": map[string]any{"type": "string", "description": "Case-insensitive substring of the model name, e.g. 'claude' or 'llama'."},
 				"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxModels, "description": "Max models to return (default 50)."},
@@ -123,14 +445,15 @@ func buildTools(st Store) []tool {
 				if ms == nil {
 					ms = []ModelInfo{}
 				}
-				return map[string]any{"models": ms, "total": total, "truncated": total > len(ms)}, nil
+				return ln.add(map[string]any{"models": ms, "total": total, "truncated": total > len(ms)}, "url", pageModels), nil
 			},
 		},
 		{
 			Name: "list_providers",
 			Description: "List the LLM providers configured in router0 for our org with how many keys each has, key status (active/error), " +
 				"and this month's estimated spend per provider. Never returns key values. Use for 'which providers do we use / is a provider key failing'. " +
-				"For per-key remaining balance use get_credits; for spend over a period use get_usage.",
+				"For per-key remaining balance and run-out estimates use get_credits; for spend over a period use get_usage; for provider errors and latency use get_reliability." +
+				linkNote + " (Provider Keys page.)",
 			InputSchema: obj(map[string]any{}),
 			Run: func(ctx context.Context, org string, _ json.RawMessage) (any, error) {
 				ks, err := st.Keys(ctx, org)
@@ -163,56 +486,66 @@ func buildTools(st Store) []tool {
 				for _, n := range order {
 					out = append(out, *idx[n])
 				}
-				return map[string]any{"providers": out, "month": time.Now().UTC().Format("2006-01")}, nil
+				return ln.add(map[string]any{"providers": out, "month": now().Format("2006-01")}, "url", pageProviders), nil
 			},
 		},
 		{
 			Name: "get_credits",
-			Description: "Remaining credits/balance per provider key (label only, never key values), plus each key's monthly budget and month-to-date spend. " +
-				"Only OpenRouter reports a live balance; other providers show no balance (remaining_usd null) and only budget/spend. " +
-				"Use for 'how many credits are left / are we about to run out'. Balances are polled periodically, see balance_polled_at for freshness.",
+			Description: "Remaining credits/balance per provider key (label only, never key values), each key's monthly budget and month-to-date spend, " +
+				"and `runout_estimate`: an ESTIMATE of when the key's credits run out (burn_usd_per_day, days_left, runout_date) from the last 7 days of spend; " +
+				"always present it as an estimate and see `runout_method`. Only OpenRouter reports a live balance; other providers show no balance " +
+				"(remaining_usd null, runout_estimate null) and only budget/spend. Use for 'how many credits are left / when do we run out / are we about to run out'. " +
+				"Balances are polled periodically, see balance_polled_at for freshness." + linkNote + " (Provider Keys page.)",
 			InputSchema: obj(map[string]any{}),
 			Run: func(ctx context.Context, org string, _ json.RawMessage) (any, error) {
 				ks, err := st.Keys(ctx, org)
 				if err != nil {
 					return nil, failed("get_credits", err)
 				}
-				if ks == nil {
-					ks = []KeyInfo{}
+				at := now()
+				burn, err := st.KeyBurn(ctx, org, at.AddDate(0, 0, -burnWindowDays), at)
+				if err != nil {
+					return nil, failed("get_credits", err)
 				}
-				if len(ks) > 200 {
-					ks = ks[:200]
+				truncated := len(ks) > maxKeys
+				if truncated {
+					ks = ks[:maxKeys]
 				}
-				return map[string]any{"keys": ks}, nil
+				type row struct {
+					KeyInfo
+					Runout *Runout `json:"runout_estimate"`
+				}
+				out := make([]row, 0, len(ks))
+				for _, k := range ks {
+					out = append(out, row{KeyInfo: k, Runout: estimateRunout(k, burn[k.ID], at)})
+				}
+				return ln.add(map[string]any{"keys": out, "truncated": truncated, "runout_method": runoutMethod}, "url", pageProviders), nil
 			},
 		},
 		{
 			Name: "get_usage",
-			Description: "Usage and estimated spend (USD) from router0's request log for a period, grouped by model, service token (which app/team called) or provider. " +
+			Description: "Usage and estimated spend (USD) from router0's request log for a period, grouped by model, service token NAME (which app/team called; never token values) or provider. " +
 				"Returns request/error counts, input/output tokens and estimated cost per group plus totals, top groups by cost (max 100). " +
-				"Use for 'how much did we spend on X', 'which model/app costs most', 'how many requests this week'. Costs are router0's estimates, not provider invoices.",
-			InputSchema: obj(map[string]any{
-				"period": map[string]any{
-					"type": "string", "enum": []string{"today", "7d", "30d", "this_month", "last_month"},
-					"description": "Time window (UTC). Default 30d.",
-				},
+				"Time window: a named `period`, or a custom `from`/`to` range (max 92 days). Narrow with `token`, `model` or `provider`, e.g. group_by=model with token='billing-app' shows what one app spent per model. " +
+				"Use for 'how much did we spend on X', 'which model/app costs most', 'what did app Y spend last week', 'how many requests this week'. " +
+				"For a per-day or per-hour trend use get_usage_timeseries. Costs are router0's estimates, not provider invoices." +
+				linkNote + " (Costs page; with group_by=token also `tokens_url`, the Service tokens page.)",
+			InputSchema: obj(filterProps(windowProps(map[string]any{
 				"group_by": map[string]any{
 					"type": "string", "enum": []string{"model", "token", "provider"},
-					"description": "How to group rows. Default model. 'token' groups by service-token name.",
+					"description": "How to group rows. Default model. 'token' groups by service-token name (one per calling app).",
 				},
 				"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxUsageRow, "description": "Max groups (default 20)."},
-			}),
+			}))),
 			Run: func(ctx context.Context, org string, raw json.RawMessage) (any, error) {
 				var a struct {
-					Period  string `json:"period"`
+					windowArgs
+					filterArgs
 					GroupBy string `json:"group_by"`
 					Limit   int    `json:"limit"`
 				}
 				if err := decode(raw, &a); err != nil {
 					return nil, err
-				}
-				if a.Period == "" {
-					a.Period = "30d"
 				}
 				if a.GroupBy == "" {
 					a.GroupBy = "model"
@@ -226,21 +559,140 @@ func buildTools(st Store) []tool {
 				if a.GroupBy != "model" && a.GroupBy != "token" && a.GroupBy != "provider" {
 					return nil, userError("group_by must be one of: model, token, provider")
 				}
-				from, to, err := period(a.Period, time.Now().UTC())
+				f, err := a.filter()
 				if err != nil {
 					return nil, err
 				}
-				res, err := st.Usage(ctx, org, from, to, a.GroupBy, a.Limit)
+				from, to, label, err := resolveWindow(a.windowArgs, now())
+				if err != nil {
+					return nil, err
+				}
+				res, err := st.Usage(ctx, org, from, to, a.GroupBy, f, a.Limit)
 				if err != nil {
 					return nil, failed("get_usage", err)
 				}
 				if res.Rows == nil {
 					res.Rows = []UsageRow{}
 				}
-				return map[string]any{
-					"period": a.Period, "from": from.Format(time.RFC3339), "to": to.Format(time.RFC3339),
-					"group_by": a.GroupBy, "groups": res.Rows, "total": res.Total, "truncated": res.Truncated,
-				}, nil
+				out := map[string]any{
+					"period": label, "from": from.Format(time.RFC3339), "to": to.Format(time.RFC3339),
+					"group_by": a.GroupBy, "filters": f.asMap(), "groups": res.Rows, "total": res.Total, "truncated": res.Truncated,
+				}
+				if a.GroupBy == "token" || f.Token != "" {
+					ln.add(out, "tokens_url", pageTokens)
+				}
+				return ln.add(out, "url", pageUsage), nil
+			},
+		},
+		{
+			Name: "get_usage_timeseries",
+			Description: "Usage and estimated spend (USD) over time from router0's request log: one row per UTC day, or per hour for short ranges, oldest first, " +
+				"each with request/error counts, input/output tokens and estimated cost, plus totals. Empty buckets are included as zeros. " +
+				"Time window: a named `period` or a custom `from`/`to` range (max 92 days). `bucket` is auto by default (hourly up to 48 hours, else daily); " +
+				"hourly is allowed up to 7 days, so at most 169 hourly or 93 daily rows. Narrow with `token` (service-token name), `model` or `provider`. " +
+				"Use for 'how did spend change day by day', 'when did the spike happen', 'requests per hour today', 'daily spend of app X this month'. " +
+				"For a breakdown by model/app/provider use get_usage. Costs are router0's estimates, not provider invoices." + linkNote + " (Costs page.)",
+			InputSchema: obj(filterProps(windowProps(map[string]any{
+				"bucket": map[string]any{
+					"type": "string", "enum": []string{"auto", "hour", "day"},
+					"description": "Bucket size (UTC). Default auto: hour for ranges up to 48 hours, else day. 'hour' needs a range of at most 7 days.",
+				},
+			}))),
+			Run: func(ctx context.Context, org string, raw json.RawMessage) (any, error) {
+				var a struct {
+					windowArgs
+					filterArgs
+					Bucket string `json:"bucket"`
+				}
+				if err := decode(raw, &a); err != nil {
+					return nil, err
+				}
+				f, err := a.filter()
+				if err != nil {
+					return nil, err
+				}
+				from, to, label, err := resolveWindow(a.windowArgs, now())
+				if err != nil {
+					return nil, err
+				}
+				bucket, err := pickBucket(a.Bucket, to.Sub(from))
+				if err != nil {
+					return nil, err
+				}
+				got, err := st.UsageSeries(ctx, org, from, to, bucket, f)
+				if err != nil {
+					return nil, failed("get_usage_timeseries", err)
+				}
+				points := fillSeries(got, from, to, bucket)
+				total := UsageRow{Key: "total"}
+				for _, p := range points {
+					total.Requests += p.Requests
+					total.Errors += p.Errors
+					total.InputTokens += p.InputTokens
+					total.OutputTokens += p.OutputTokens
+					total.EstimatedCostUSD += p.EstimatedCostUSD
+				}
+				return ln.add(map[string]any{
+					"period": label, "from": from.Format(time.RFC3339), "to": to.Format(time.RFC3339),
+					"bucket": bucket, "filters": f.asMap(), "buckets": points, "total": total,
+				}, "url", pageUsage), nil
+			},
+		},
+		{
+			Name: "get_reliability",
+			Description: "Errors, failovers and latency from router0's request log for a period. Returns: `summary` (requests, errors, error_rate, " +
+				"failover_requests = requests where more than one provider key was tried or skipped, how many of those were recovered_by_failover or failed_after_failover, " +
+				"and p50/p90/p95/p99 end-to-end latency in ms of successful requests); `final_errors` (what callers received, by error code and HTTP status); " +
+				"`providers` (per provider: successful, failed and skipped attempts and latency percentiles of successful attempts); and `attempt_failures` " +
+				"(per provider and error type: rate_limit, insufficient_credits, auth, model_unavailable, bad_request, transient; or the skip reason when a key was skipped, e.g. rate_limited, credits_exhausted, budget_exhausted). " +
+				"Time window: a named `period` (default 7d here) or a custom `from`/`to` range (max 92 days). " +
+				"Use for 'is provider X failing', 'why are requests erroring', 'how often do we fail over', 'how slow is router0 / provider X'. " +
+				"Error messages and prompts are not stored, only error types and codes." + linkNote + " (Requests page, which has the per-request failover trail.)",
+			InputSchema: obj(windowProps(map[string]any{
+				"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxReliability, "description": "Max rows per list (default 20)."},
+			})),
+			Run: func(ctx context.Context, org string, raw json.RawMessage) (any, error) {
+				var a struct {
+					windowArgs
+					Limit int `json:"limit"`
+				}
+				if err := decode(raw, &a); err != nil {
+					return nil, err
+				}
+				if a.Limit == 0 {
+					a.Limit = 20
+				}
+				if a.Limit < 1 || a.Limit > maxReliability {
+					return nil, userError(fmt.Sprintf("limit must be between 1 and %d", maxReliability))
+				}
+				if a.Period == "" && strings.TrimSpace(a.From) == "" && strings.TrimSpace(a.To) == "" {
+					a.Period = "7d"
+				}
+				from, to, label, err := resolveWindow(a.windowArgs, now())
+				if err != nil {
+					return nil, err
+				}
+				res, err := st.Reliability(ctx, org, from, to, a.Limit)
+				if err != nil {
+					return nil, failed("get_reliability", err)
+				}
+				if res.FinalErrors == nil {
+					res.FinalErrors = []FinalError{}
+				}
+				if res.Providers == nil {
+					res.Providers = []ProviderReliability{}
+				}
+				if res.Failures == nil {
+					res.Failures = []AttemptFailure{}
+				}
+				if res.Summary.Requests > 0 {
+					res.Summary.ErrorRate = round(float64(res.Summary.Errors)/float64(res.Summary.Requests), 4)
+				}
+				return ln.add(map[string]any{
+					"period": label, "from": from.Format(time.RFC3339), "to": to.Format(time.RFC3339),
+					"summary": res.Summary, "final_errors": res.FinalErrors, "providers": res.Providers,
+					"attempt_failures": res.Failures, "truncated": res.Truncated,
+				}, "url", pageRequests), nil
 			},
 		},
 	}

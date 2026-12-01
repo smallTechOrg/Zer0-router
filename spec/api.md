@@ -295,14 +295,35 @@ Query: `limit` (default 50, max 200), `before` (RFC3339 cursor on `created_at`),
 
 **Auth:** `Authorization: Bearer <ROUTER0_MCP_TOKEN>` (comma-separated list allowed; compared in constant time). Separate from `r0-sk-…` service tokens. Unset or empty = endpoint disabled, every call 401 with a JSON-RPC error body. The token is bound to one org by `ROUTER0_MCP_ORG` (org UUID; required when a token is set, otherwise the endpoint stays disabled), so no argument can name another org.
 
-Every tool has `annotations.readOnlyHint: true` and an `inputSchema`; results carry `structuredContent` plus the same JSON as text. Bad arguments and backend failures are `isError: true` results. No tool returns provider keys or token values. Zer0's injected `audience`, `conversation` and `asker_slack_id` are not declared (router0 data is org-level, not per-asker).
+Every tool has `annotations.readOnlyHint: true` and an `inputSchema`; results carry `structuredContent` plus the same JSON as text. Bad arguments and backend failures are `isError: true` results. No tool returns provider keys, key ids, token values or token hashes; service tokens appear by name only. Zer0's injected `audience`, `conversation` and `asker_slack_id` are not declared (router0 data is org-level, not per-asker).
 
-| Tool | Arguments | Result |
-|---|---|---|
-| `list_models` | `query?`, `limit?` (1–200, default 50) | `models` [`id`, `providers`, `alias_of?`], `total`, `truncated` |
-| `list_providers` | none | `providers` [`provider`, `keys`, `active_keys`, `month_spend_usd`], `month` |
-| `get_credits` | none | `keys` [`provider`, `label`, `status`, `month_spend_usd`, `monthly_budget_usd`, `balance_status`, `remaining_usd`, `limit_usd`, `balance_polled_at`] (only OpenRouter has live balances) |
-| `get_usage` | `period?` (`today`, `7d`, `30d` default, `this_month`, `last_month`), `group_by?` (`model` default, `token`, `provider`), `limit?` (1–100, default 20) | `groups` [`key`, `requests`, `errors`, `input_tokens`, `output_tokens`, `estimated_cost_usd`] by cost desc, `total`, `truncated`, `from`, `to` |
+**Dashboard links:** when the optional env var `ROUTER0_DASHBOARD_URL` (absolute `http(s)` base URL of the dashboard, no query or fragment) is set, every result has `url`, the absolute link to the matching dashboard page. Unset or invalid: `url` is omitted.
+
+**Time window** (`get_usage`, `get_usage_timeseries`, `get_reliability`): either `period` (`today`, `7d`, `30d`, `this_month`, `last_month`) or a custom range `from` + optional `to` (UTC; `YYYY-MM-DD` or RFC 3339). Not both. A date-only `to` includes that whole day, an RFC 3339 `to` is exclusive, the default and upper bound is now. `from` must be in the past and before `to`; the range is at most 92 days. Results echo the resolved `from`/`to` and `period` (`custom` for a range).
+
+**Filters** (`get_usage`, `get_usage_timeseries`): `token?` (exact service-token name), `model?` (exact canonical model), `provider?`; each at most 200 characters; echoed in `filters`.
+
+| Tool | Arguments | Result | `url` page |
+|---|---|---|---|
+| `list_models` | `query?`, `limit?` (1–200, default 50) | `models` [`id`, `providers`, `alias_of?`], `total`, `truncated` | `/dashboard/catalog` |
+| `list_providers` | none | `providers` [`provider`, `keys`, `active_keys`, `month_spend_usd`], `month` | `/dashboard/keys` |
+| `get_credits` | none | `keys` [`provider`, `label`, `status`, `month_spend_usd`, `monthly_budget_usd`, `balance_status`, `remaining_usd`, `limit_usd`, `balance_polled_at`, `runout_estimate`] (max 200, `truncated`; only OpenRouter has live balances), `runout_method` | `/dashboard/keys` |
+| `get_usage` | time window (default `30d`), filters, `group_by?` (`model` default, `token` = service-token name, `provider`), `limit?` (1–100, default 20) | `groups` [`key`, `requests`, `errors`, `input_tokens`, `output_tokens`, `estimated_cost_usd`] by cost desc, `total`, `truncated`, `filters`, `from`, `to`; with `group_by=token` or a `token` filter also `tokens_url` (`/dashboard/tokens`) | `/dashboard/costs` |
+| `get_usage_timeseries` | time window (default `30d`), filters, `bucket?` (`auto` default, `hour`, `day`) | `bucket`, `buckets` [`start`, `requests`, `errors`, `input_tokens`, `output_tokens`, `estimated_cost_usd`] oldest first, zero-filled, `total`, `filters`, `from`, `to` | `/dashboard/costs` |
+| `get_reliability` | time window (default `7d`), `limit?` (1–50 rows per list, default 20) | `summary`, `final_errors`, `providers`, `attempt_failures`, `truncated`, `from`, `to` (below) | `/dashboard/requests` |
+
+`get_usage_timeseries` buckets are UTC. `auto` is hourly for ranges up to 48 hours, else daily. `hour` is refused for ranges over 7 days, so a result has at most 169 hourly or 93 daily buckets.
+
+`get_reliability` reads only what the request log stores:
+
+- `summary`: `requests`, `errors`, `error_rate`, `failover_requests` (requests whose log shows more than one provider key tried or skipped, `attempt_count > 1`), `recovered_by_failover` (of those, succeeded), `failed_after_failover`, `success_latency_ms` {`p50`, `p90`, `p95`, `p99`} (end-to-end latency of successful requests; `null` without any).
+- `final_errors` [`error_code`, `http_status`, `count`]: what callers received.
+- `providers` [`provider`, `attempts_ok`, `attempts_error`, `attempts_skipped`, `success_latency_ms`]: per upstream attempt (`request_attempts`), latency of successful attempts.
+- `attempt_failures` [`provider`, `outcome` (`error` or `skipped`), `error_type`, `count`]: `error_type` is the error class (`rate_limit`, `insufficient_credits`, `auth`, `model_unavailable`, `bad_request`, `transient`) for errors and the skip reason (`rate_limited`, `credits_exhausted`, `budget_exhausted`, …) for skipped keys.
+
+Not available because it is not stored: error message text and provider error bodies, time to first token, per-attempt cost, and requests the recorder dropped.
+
+`get_credits.runout_estimate` is an estimate, `null` unless the key has a polled balance (`remaining_usd`, last poll not `error`) and spend in the last 7 days: {`estimate: true`, `burn_usd_per_day`, `basis_days`, `days_left`, `runout_date`}. Method (also returned as `runout_method`): `burn_usd_per_day` = estimated cost of the key's successful requests in the last 7 days ÷ days covered (`basis_days`: 7, or the time since the key's first request in that window, minimum 1); `days_left` = `remaining_usd` ÷ `burn_usd_per_day`, counted from `balance_polled_at`, capped at 3650. It assumes a constant rate and ignores top-ups and spend outside router0. There is no balance history, so the burn rate comes from the request log, not from balance deltas.
 
 Costs are router0's estimates from the request log, not provider invoices.
 

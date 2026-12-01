@@ -30,9 +30,13 @@ type Config struct {
 	Tokens []string
 	// OrgID is the single org every tool call is scoped to.
 	OrgID string
+	// DashboardURL is the dashboard's public base URL (e.g. https://router0.example.com).
+	// When set, every tool result carries an absolute `url` to the matching page.
+	DashboardURL string
 }
 
-// ConfigFromEnv reads ROUTER0_MCP_TOKEN (comma-separated) and ROUTER0_MCP_ORG.
+// ConfigFromEnv reads ROUTER0_MCP_TOKEN (comma-separated), ROUTER0_MCP_ORG and the
+// optional ROUTER0_DASHBOARD_URL.
 // No token means disabled with no error; a token without an org is an error.
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	var c Config
@@ -42,6 +46,7 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		}
 	}
 	c.OrgID = strings.TrimSpace(getenv("ROUTER0_MCP_ORG"))
+	c.DashboardURL = strings.TrimSpace(getenv("ROUTER0_DASHBOARD_URL"))
 	if len(c.Tokens) > 0 && c.OrgID == "" {
 		return Config{}, errors.New("ROUTER0_MCP_ORG is required when ROUTER0_MCP_TOKEN is set")
 	}
@@ -57,7 +62,7 @@ type Server struct {
 
 // New builds the server over a data store.
 func New(cfg Config, store Store) *Server {
-	s := &Server{cfg: cfg, tools: buildTools(store)}
+	s := &Server{cfg: cfg, tools: buildTools(store, newLinks(cfg.DashboardURL))}
 	for _, t := range cfg.Tokens {
 		s.hashes = append(s.hashes, sha256.Sum256([]byte(t)))
 	}
@@ -150,7 +155,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"protocolVersion": pv,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": "router0", "version": "1.0.0"},
-			"instructions":    "router0 is the LLM gateway. Read-only: models, providers, usage, spend and credits for one org.",
+			"instructions":    "router0 is the LLM gateway. Read-only: models, providers, usage and spend (by model, app/service-token name, provider, day or hour), errors, failovers, latency, credits and run-out estimates for one org. Results link to the router0 dashboard.",
 		})
 	case "ping":
 		s.result(w, req.ID, map[string]any{})
