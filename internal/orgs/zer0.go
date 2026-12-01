@@ -11,9 +11,6 @@ import (
 )
 
 var (
-	// ErrOtherOrg: the user already belongs to a different router0 org than the tenant maps to
-	// (router0 users belong to exactly one org).
-	ErrOtherOrg = errors.New("user belongs to another org")
 	// ErrIdentityConflict: the email is already linked to a different Zer0 identity.
 	ErrIdentityConflict = errors.New("email linked to another zer0 identity")
 	// ErrOrgNotFound: the mapped org does not exist.
@@ -36,6 +33,7 @@ type Zer0User struct {
 	ID, Email, Role, Status string // Role = platform role (user|admin)
 	Org                     Org
 	Created                 bool
+	OwnOrg                  bool // signed in to the user's own org, not the one the tenant maps to
 }
 
 // ProvisionZer0User finds or creates the router0 user for a verified Zer0 sign-in
@@ -44,8 +42,8 @@ type Zer0User struct {
 //   - find by (tenant, sub); else by email (and link it); else create (no password);
 //   - a disabled user gets ErrUserDisabled;
 //   - no membership: join the org with id.OrgRole; membership in another org:
-//     ErrOtherOrg; same org: the role follows Zer0 (id.OrgRole), except an owner
-//     stays owner.
+//     sign in to that org with the role held there (OwnOrg); same org: the role
+//     follows Zer0 (id.OrgRole), except an owner stays owner.
 func ProvisionZer0User(ctx context.Context, pool *pgxpool.Pool, id Zer0Identity) (Zer0User, error) {
 	email := strings.ToLower(strings.TrimSpace(id.Email))
 	var u Zer0User
@@ -121,7 +119,15 @@ func ProvisionZer0User(ctx context.Context, pool *pgxpool.Pool, id Zer0Identity)
 		case err != nil:
 			return err
 		case !strings.EqualFold(curOrg, id.OrgID):
-			return ErrOtherOrg
+			// Someone who already has their own router0 org (e.g. from before Zer0 sign-in) signs in to that
+			// org with the role they hold there: their tokens and keys keep working, and Zer0's role only
+			// governs the org the tenant maps to. Zer0 still decided they may use router0 at all.
+			if err := tx.QueryRow(ctx, `SELECT name FROM orgs WHERE id = $1`, curOrg).Scan(&orgName); err != nil {
+				return err
+			}
+			u.Org = Org{ID: curOrg, Name: orgName, Role: curRole}
+			u.OwnOrg = true
+			return nil
 		case curRole != RoleOwner && curRole != id.OrgRole:
 			if _, err := tx.Exec(ctx, `UPDATE org_members SET role = $3 WHERE org_id = $1 AND user_id = $2`, id.OrgID, u.ID, id.OrgRole); err != nil {
 				return err

@@ -82,8 +82,9 @@ both URLs in the run summary.
      `ROUTER0_LEGACY_LOGIN` (`true` keeps email/password login as a break-glass path).
   With the issuer set, the dashboard login is "Sign in with Google" via Zer0, and email/password login is
   closed unless `ROUTER0_LEGACY_LOGIN=true`. Make sure the people who need access (including the platform
-  admin, if it should keep signing in) have a router0 role in Zer0, and that their router0 user is in the
-  mapped org: a user in another org is refused.
+  admin, if it should keep signing in) have a router0 role in Zer0. A user who already belongs to another
+  org (e.g. their own, from before Zer0) signs in to that org with the role they hold there; everyone else
+  joins the mapped org with the role from Zer0.
 
 ## First login
 

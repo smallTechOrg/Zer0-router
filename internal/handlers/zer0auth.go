@@ -130,9 +130,6 @@ func (h *Zer0AuthHandler) Exchange(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, orgs.ErrUserDisabled):
 		h.deny(w, c, http.StatusForbidden, "account_disabled", "Account is disabled")
 		return
-	case errors.Is(err, orgs.ErrOtherOrg):
-		h.deny(w, c, http.StatusConflict, "org_conflict", "Your router0 account belongs to another org. Ask a router0 admin.")
-		return
 	case errors.Is(err, orgs.ErrIdentityConflict):
 		h.deny(w, c, http.StatusConflict, "identity_conflict", "This email is linked to a different Zer0 account. Ask a router0 admin.")
 		return
@@ -145,7 +142,7 @@ func (h *Zer0AuthHandler) Exchange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "db_error", "Failed to sign in")
 		return
 	}
-	slog.Info("zer0: signed in", "sub", c.Subject, "tenant", c.Tenant, "user_id", u.ID, "org_id", u.Org.ID, "org_role", u.Org.Role, "created", u.Created)
+	slog.Info("zer0: signed in", "sub", c.Subject, "tenant", c.Tenant, "user_id", u.ID, "org_id", u.Org.ID, "org_role", u.Org.Role, "created", u.Created, "own_org", u.OwnOrg)
 	h.auth.writeSession(w, u.ID, u.Email, u.Role, u.Status, &orgJSON{ID: u.Org.ID, Name: u.Org.Name, Role: u.Org.Role})
 }
 

@@ -259,8 +259,15 @@ func TestZer0WebSignIn(t *testing.T) {
 	var otherUser string
 	e.pool.QueryRow(ctx, `INSERT INTO users (email, password_hash) VALUES ($1,'x') RETURNING id::text`, otherEmail).Scan(&otherUser)
 	e.pool.Exec(ctx, `INSERT INTO org_members (org_id, user_id, role) VALUES ($1,$2,'owner')`, e.otherID, otherUser)
-	if w, m = e.signIn(func(c jwt.MapClaims) { c["email"] = otherEmail }); w.Code != 409 || errCode(m) != "org_conflict" {
-		t.Fatalf("org mismatch: %d %v", w.Code, m)
+	// They sign in to their own org with the role they hold there (owner), not the mapped org with Zer0's role.
+	if w, m = e.signIn(func(c jwt.MapClaims) { c["email"] = otherEmail; c["roles"] = []string{"viewer"} }); w.Code != 200 ||
+		m["org"].(map[string]any)["id"] != e.otherID || m["org"].(map[string]any)["role"] != "owner" {
+		t.Fatalf("own org: %d %v", w.Code, m)
+	}
+	var mapped int
+	e.pool.QueryRow(ctx, `SELECT count(*) FROM org_members WHERE org_id = $1 AND user_id = $2`, e.orgID, otherUser).Scan(&mapped)
+	if mapped != 0 {
+		t.Fatal("a user with their own org must not be added to the mapped org")
 	}
 
 	// Disabled user.
