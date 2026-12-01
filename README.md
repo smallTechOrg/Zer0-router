@@ -166,6 +166,27 @@ Integration tests (`internal/integration`) drive `server.New`, the same route ta
 
 The gateway (`router0-gateway`) serves `POST /mcp` (MCP, Streamable HTTP, JSON only) with tools `list_models`, `list_providers`, `get_credits` (balances, budgets and a run-out estimate per key), `get_usage` (spend by model, service-token name or provider; named periods or a custom `from`/`to` range), `get_usage_timeseries` (daily or hourly buckets) and `get_reliability` (errors by provider and type, failover counts, latency percentiles). It is disabled unless `ROUTER0_MCP_TOKEN` (bearer token, comma-separated list allowed, separate from `r0-sk-...` tokens) is set; `ROUTER0_MCP_ORG` (org UUID the token is bound to) is then required. Set the optional `ROUTER0_DASHBOARD_URL` (the dashboard's public base URL, e.g. `https://router0.example.com`) and every tool result carries `url`, an absolute link to the matching dashboard page; unset, results have no `url`. Nothing is writable and no key or token values are returned. Details in `spec/api.md`.
 
+### Sign-in and identity via Zer0
+
+router0 implements the agent side of the Zer0 identity contract (v1). Everything is off until `ROUTER0_ZER0_ISSUER` is set.
+
+| Variable (gateway) | Meaning |
+|---|---|
+| `ROUTER0_ZER0_ISSUER` | Zer0's public base URL (OIDC issuer). Discovery and JWKS are read from it (JWKS cached 1 h, refetched once on an unknown `kid`). |
+| `ROUTER0_ZER0_CLIENT_ID` / `ROUTER0_ZER0_CLIENT_SECRET` | router0's OIDC client at Zer0 (`client_id` = `router0`). With the issuer they turn on "Sign in with Google". |
+| `ROUTER0_ZER0_TENANT_ORGS` | Zer0 tenant to router0 org, e.g. `smalltech=<org uuid>` (comma-separated for more). |
+| `ROUTER0_DASHBOARD_URL` | The dashboard's public URL; the OIDC redirect URI is this plus `/auth/zer0/callback` (override: `ROUTER0_ZER0_REDIRECT_URL`). |
+| `ROUTER0_REQUIRE_IDENTITY` | `true`: `/mcp` tool calls without a valid `X-Zer0-Identity` are refused. Default `false`. |
+| `ROUTER0_LEGACY_LOGIN` | `true`: keep email/password login (and invite registration) while Zer0 sign-in is on. Default `false`. |
+
+**Dashboard sign-in.** With issuer, client id, client secret and a redirect URI set, the login page shows "Sign in with Google". The gateway builds the authorization request (code + PKCE S256, `state`, `nonce`, `tenant` when exactly one is mapped), Zer0 redirects to the dashboard's `/auth/zer0/callback`, and the gateway redeems the code server-side with the client secret and verifies the ID token (signature, `iss`, `aud` = client id, `exp`/`iat` with 60 s skew, `nonce`, `email_verified`). The tenant must be in `ROUTER0_ZER0_TENANT_ORGS`. router0 then finds the user by (tenant, Zer0 `sub`), else by verified email (and links it), else creates it without a password, puts it in the mapped org and issues router0's own session (the same JWT and refresh cookie as password login). Logout ends the router0 session only.
+
+**Role mapping.** router0 org roles: owner and admin can change tokens, keys, routing, aliases and the catalog; member is read-only. Zer0's router0 role maps on every sign-in: `viewer` to member, `editor` to admin, `admin` to admin. An owner stays owner. No role means no access. A user who already belongs to a different router0 org is refused (a router0 user has one org).
+
+**MCP.** Zer0 sends `X-Zer0-Identity` with each `/mcp` call (next to the MCP bearer token). router0 verifies it (`aud` = `router0`, `typ` = `zer0-identity`), maps the tenant to an org, which must be `ROUTER0_MCP_ORG`, and needs at least `viewer` (all tools are reads). A refusal is a tool result with `isError: true` and a plain reason. A call without the header works as before unless `ROUTER0_REQUIRE_IDENTITY=true`. Tokens are never logged; `sub`, `tenant`, tool and decision are.
+
+**Register at Zer0:** client `router0`, redirect URI `<dashboard URL>/auth/zer0/callback` (production: the value of `ROUTER0_DASHBOARD_URL` plus that path, e.g. `https://router0.smalltech.in/auth/zer0/callback`; locally `http://localhost:3000/auth/zer0/callback`).
+
 ## Layout
 
 ```
@@ -178,6 +199,7 @@ internal/keys/ keystate/ catalog/  provider keys + priority, cooldown state, mod
 internal/routing/ providers/       candidate plans + failover, provider adapters
 internal/handlers/ metadata/ metrics/
 internal/mcp/        read-only MCP server (/mcp)
+internal/zer0/       Zer0 identity: X-Zer0-Identity checks, OIDC sign-in (discovery, JWKS, PKCE)
 internal/testutil/mockprovider/    scripted OpenAI-compatible mock provider
 internal/integration/              Phase 1 integration tests (build tag: integration)
 migrations/          SQL migrations (run automatically on start)

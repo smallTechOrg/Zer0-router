@@ -36,6 +36,13 @@ jobs:
       ADMIN_EMAIL: ${{ vars.ROUTER0_ADMIN_EMAIL }}
       DB_MAX_CONNS: ${{ vars.ROUTER0_DB_MAX_CONNS }}
       MCP_ORG: ${{ vars.ROUTER0_MCP_ORG }}   # org id the read-only MCP token is bound to (required with ROUTER0_MCP_TOKEN)
+      # Zer0 identity (all optional; unset = today's behaviour). The client secret is the
+      # Secret Manager secret router0-zer0-client-secret, mounted only when ZER0_ISSUER is set.
+      ZER0_ISSUER: ${{ vars.ROUTER0_ZER0_ISSUER }}
+      ZER0_CLIENT_ID: ${{ vars.ROUTER0_ZER0_CLIENT_ID }}
+      ZER0_TENANT_ORGS: ${{ vars.ROUTER0_ZER0_TENANT_ORGS }}
+      REQUIRE_IDENTITY: ${{ vars.ROUTER0_REQUIRE_IDENTITY }}
+      LEGACY_LOGIN: ${{ vars.ROUTER0_LEGACY_LOGIN }}
       GATEWAY_SERVICE: router0-gateway
       DASHBOARD_SERVICE: router0-dashboard
     steps:
@@ -72,6 +79,18 @@ jobs:
           # optional repo variable ROUTER0_DASHBOARD_URL is set, else the dashboard's stable
           # run.app URL (same rule as the dashboard deploy step below).
           DASH_URL="${CUSTOM_DASH_URL:-https://${DASHBOARD_SERVICE}-${PROJECT_NUMBER}.${REGION}.run.app}"
+          # Env vars joined with "|" (gcloud's ^|^ delimiter syntax), because
+          # ROUTER0_ZER0_TENANT_ORGS may contain commas.
+          envs=(LOG_LEVEL=info "ADMIN_EMAIL=${ADMIN_EMAIL}" "DB_MAX_CONNS=${DB_MAX_CONNS:-1}" ROUTER0_RECORDER_SYNC=true
+                "ROUTER0_MCP_ORG=${MCP_ORG}" "ROUTER0_DASHBOARD_URL=${DASH_URL%/}"
+                "ROUTER0_REQUIRE_IDENTITY=${REQUIRE_IDENTITY:-false}" "ROUTER0_LEGACY_LOGIN=${LEGACY_LOGIN:-false}")
+          SECRETS="DATABASE_URL=router0-database-url:latest,AES_KEY=router0-aes-key:latest,JWT_SECRET=router0-jwt-secret:latest,ADMIN_PASSWORD=router0-admin-password:latest,ROUTER0_MCP_TOKEN=router0-mcp-token:latest"
+          if [ -n "${ZER0_ISSUER}" ]; then
+            # Zer0 on: the OIDC redirect URI is ROUTER0_DASHBOARD_URL + /auth/zer0/callback.
+            envs+=("ROUTER0_ZER0_ISSUER=${ZER0_ISSUER}" "ROUTER0_ZER0_CLIENT_ID=${ZER0_CLIENT_ID:-router0}" "ROUTER0_ZER0_TENANT_ORGS=${ZER0_TENANT_ORGS}")
+            SECRETS="${SECRETS},ROUTER0_ZER0_CLIENT_SECRET=router0-zer0-client-secret:latest"
+          fi
+          ENV_VARS="^|^$(IFS='|'; echo "${envs[*]}")"
           args=(
             --image "${REGISTRY}/gateway:${GITHUB_SHA}"
             --region "${REGION}"
@@ -83,8 +102,8 @@ jobs:
             --concurrency 80
             --memory 512Mi
             --timeout 900                # long streaming completions
-            --set-env-vars "LOG_LEVEL=info,ADMIN_EMAIL=${ADMIN_EMAIL},DB_MAX_CONNS=${DB_MAX_CONNS:-1},ROUTER0_RECORDER_SYNC=true,ROUTER0_MCP_ORG=${MCP_ORG},ROUTER0_DASHBOARD_URL=${DASH_URL%/}"
-            --set-secrets "DATABASE_URL=router0-database-url:latest,AES_KEY=router0-aes-key:latest,JWT_SECRET=router0-jwt-secret:latest,ADMIN_PASSWORD=router0-admin-password:latest,ROUTER0_MCP_TOKEN=router0-mcp-token:latest"
+            --set-env-vars "${ENV_VARS}"
+            --set-secrets "${SECRETS}"
             --quiet
           )
           if [ -n "${CLOUDSQL_INSTANCE}" ]; then
