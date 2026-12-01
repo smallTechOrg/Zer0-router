@@ -62,6 +62,9 @@ both URLs in the run summary.
   script does) is the bearer token; repo variable `ROUTER0_MCP_ORG` is the org id it is bound to. Without
   `ROUTER0_MCP_ORG` the endpoint stays disabled (401). Read the token with
   `gcloud secrets versions access latest --secret router0-mcp-token` and give it to Zer0.
+  MCP results link to the dashboard: the gateway gets `ROUTER0_DASHBOARD_URL` from the optional repo variable
+  of the same name (the dashboard's custom domain, already used for `NEXTAUTH_URL`); when the variable is unset
+  the workflow passes the dashboard's stable `run.app` URL instead, so nothing needs to be configured.
 
 ## First login
 

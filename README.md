@@ -164,7 +164,7 @@ Integration tests (`internal/integration`) drive `server.New`, the same route ta
 
 ### MCP endpoint (read-only, for Zer0)
 
-The gateway (`router0-gateway`) serves `POST /mcp` (MCP, Streamable HTTP, JSON only) with tools `list_models`, `list_providers`, `get_credits` and `get_usage`. It is disabled unless `ROUTER0_MCP_TOKEN` (bearer token, comma-separated list allowed, separate from `r0-sk-...` tokens) is set; `ROUTER0_MCP_ORG` (org UUID the token is bound to) is then required. Nothing is writable and no key or token values are returned. Details in `spec/api.md`.
+The gateway (`router0-gateway`) serves `POST /mcp` (MCP, Streamable HTTP, JSON only) with tools `list_models`, `list_providers`, `get_credits` (balances, budgets and a run-out estimate per key), `get_usage` (spend by model, service-token name or provider; named periods or a custom `from`/`to` range), `get_usage_timeseries` (daily or hourly buckets) and `get_reliability` (errors by provider and type, failover counts, latency percentiles). It is disabled unless `ROUTER0_MCP_TOKEN` (bearer token, comma-separated list allowed, separate from `r0-sk-...` tokens) is set; `ROUTER0_MCP_ORG` (org UUID the token is bound to) is then required. Set the optional `ROUTER0_DASHBOARD_URL` (the dashboard's public base URL, e.g. `https://router0.example.com`) and every tool result carries `url`, an absolute link to the matching dashboard page; unset, results have no `url`. Nothing is writable and no key or token values are returned. Details in `spec/api.md`.
 
 ## Layout
 

@@ -12,8 +12,15 @@ import (
 )
 
 type fakeStore struct {
-	gotOrg string
-	err    error
+	gotOrg     string
+	err        error
+	gotFrom    time.Time
+	gotTo      time.Time
+	gotFilter  UsageFilter
+	gotBucket  string
+	series     []UsageBucket
+	burn       map[string]KeyBurn
+	storeCalls int
 }
 
 func (f *fakeStore) Models(_ context.Context, org, q string) ([]ModelInfo, error) {
@@ -28,21 +35,61 @@ func (f *fakeStore) Keys(_ context.Context, org string) ([]KeyInfo, error) {
 	f.gotOrg = org
 	rem := 4.5
 	return []KeyInfo{
-		{Provider: "openrouter", Label: "main", Status: "active", MonthSpendUSD: 1.5, BalanceStatus: "ok", RemainingUSD: &rem},
-		{Provider: "openrouter", Label: "bad", Status: "error", MonthSpendUSD: 0.5},
-		{Provider: "groq", Label: "g", Status: "active"},
+		{ID: "k-main", Provider: "openrouter", Label: "main", Status: "active", MonthSpendUSD: 1.5, BalanceStatus: "ok", RemainingUSD: &rem,
+			BalancePolledAt: "2026-03-15T10:00:00Z"},
+		{ID: "k-bad", Provider: "openrouter", Label: "bad", Status: "error", MonthSpendUSD: 0.5},
+		{ID: "k-g", Provider: "groq", Label: "g", Status: "active"},
 	}, nil
 }
 
-func (f *fakeStore) Usage(_ context.Context, org string, from, to time.Time, groupBy string, limit int) (UsageResult, error) {
-	f.gotOrg = org
+func (f *fakeStore) UsageSeries(_ context.Context, org string, from, to time.Time, bucket string, flt UsageFilter) ([]UsageBucket, error) {
+	f.gotOrg, f.gotFrom, f.gotTo, f.gotBucket, f.gotFilter = org, from, to, bucket, flt
+	f.storeCalls++
+	return f.series, f.err
+}
+
+func (f *fakeStore) Reliability(_ context.Context, org string, from, to time.Time, limit int) (ReliabilityResult, error) {
+	f.gotOrg, f.gotFrom, f.gotTo = org, from, to
+	f.storeCalls++
+	if f.err != nil {
+		return ReliabilityResult{}, f.err
+	}
+	return ReliabilityResult{
+		Summary:     ReliabilitySummary{Requests: 10, Errors: 2, FailoverRequests: 3, RecoveredByFailover: 2, FailedAfterFailover: 1, SuccessLatencyMs: &Latency{P50: 100, P90: 200, P95: 300, P99: 400}},
+		FinalErrors: []FinalError{{ErrorCode: "rate_limit_exceeded", HTTPStatus: 429, Count: 2}},
+		Providers:   []ProviderReliability{{Provider: "groq", AttemptsOK: 8, AttemptsError: 3}},
+		Failures:    []AttemptFailure{{Provider: "groq", Outcome: "error", ErrorType: "rate_limit", Count: 3}},
+	}, nil
+}
+
+func (f *fakeStore) KeyBurn(_ context.Context, org string, from, to time.Time) (map[string]KeyBurn, error) {
+	f.gotOrg, f.gotFrom, f.gotTo = org, from, to
+	return f.burn, f.err
+}
+
+func (f *fakeStore) Usage(_ context.Context, org string, from, to time.Time, groupBy string, flt UsageFilter, limit int) (UsageResult, error) {
+	f.gotOrg, f.gotFrom, f.gotTo, f.gotFilter = org, from, to, flt
+	f.storeCalls++
+	if f.err != nil {
+		return UsageResult{}, f.err
+	}
 	return UsageResult{Rows: []UsageRow{{Key: "m", Requests: 2, EstimatedCostUSD: 1}}, Total: UsageRow{Key: "total", Requests: 2, EstimatedCostUSD: 1}}, nil
 }
 
 const org = "11111111-1111-1111-1111-111111111111"
 
+const dash = "https://dash.example.com"
+
 func newSrv(st *fakeStore) *Server {
-	return New(Config{Tokens: []string{"tok-a", "tok-b"}, OrgID: org}, st)
+	return New(Config{Tokens: []string{"tok-a", "tok-b"}, OrgID: org, DashboardURL: dash + "/"}, st)
+}
+
+// fixedNow pins the tools' clock for a test.
+func fixedNow(t *testing.T, at time.Time) {
+	t.Helper()
+	old := now
+	now = func() time.Time { return at }
+	t.Cleanup(func() { now = old })
 }
 
 func post(s *Server, token, body string) *httptest.ResponseRecorder {
@@ -108,8 +155,12 @@ func TestConfigFromEnv(t *testing.T) {
 		t.Fatal("token without org must error")
 	}
 	c, err := ConfigFromEnv(env(map[string]string{"ROUTER0_MCP_TOKEN": " a, b ,", "ROUTER0_MCP_ORG": org}))
-	if err != nil || len(c.Tokens) != 2 || c.Tokens[1] != "b" {
+	if err != nil || len(c.Tokens) != 2 || c.Tokens[1] != "b" || c.DashboardURL != "" {
 		t.Fatalf("%v %v", c, err)
+	}
+	c, _ = ConfigFromEnv(env(map[string]string{"ROUTER0_MCP_TOKEN": "a", "ROUTER0_MCP_ORG": org, "ROUTER0_DASHBOARD_URL": " https://d.example.com "}))
+	if c.DashboardURL != "https://d.example.com" {
+		t.Fatalf("dashboard url: %q", c.DashboardURL)
 	}
 }
 
@@ -185,9 +236,17 @@ func TestToolsList(t *testing.T) {
 			}
 		}
 	}
-	for _, n := range []string{"list_models", "list_providers", "get_credits", "get_usage"} {
+	for _, n := range []string{"list_models", "list_providers", "get_credits", "get_usage", "get_usage_timeseries", "get_reliability"} {
 		if !names[n] {
 			t.Errorf("missing %s", n)
+		}
+	}
+	if len(tools) != 6 {
+		t.Errorf("want 6 tools, got %d", len(tools))
+	}
+	for _, x := range tools {
+		if d := x.(map[string]any)["description"].(string); !strings.Contains(d, "dashboard") || !strings.Contains(d, "Use for") {
+			t.Errorf("%v: description must say when to use it and mention dashboard links", x.(map[string]any)["name"])
 		}
 	}
 }
@@ -290,5 +349,281 @@ func TestPeriod(t *testing.T) {
 	f, _, _ = period("today", now)
 	if f.Hour() != 0 || f.Day() != 15 {
 		t.Errorf("%v", f)
+	}
+}
+
+func sc(t *testing.T, s *Server, name, args string) map[string]any {
+	t.Helper()
+	r := call(t, s, name, args)
+	if r["isError"] == true || r["rpcError"] != nil {
+		t.Fatalf("%s %s: %v", name, args, r)
+	}
+	return r["structuredContent"].(map[string]any)
+}
+
+func errText(t *testing.T, s *Server, name, args string) string {
+	t.Helper()
+	r := call(t, s, name, args)
+	if r["isError"] != true {
+		t.Fatalf("%s %s: want isError, got %v", name, args, r)
+	}
+	return r["content"].([]any)[0].(map[string]any)["text"].(string)
+}
+
+func TestDashboardLinks(t *testing.T) {
+	want := map[string]string{
+		"list_models": "/dashboard/catalog", "list_providers": "/dashboard/keys", "get_credits": "/dashboard/keys",
+		"get_usage": "/dashboard/costs", "get_usage_timeseries": "/dashboard/costs", "get_reliability": "/dashboard/requests",
+	}
+	s := newSrv(&fakeStore{})
+	for name, page := range want {
+		if got := sc(t, s, name, `{}`)["url"]; got != dash+page {
+			t.Errorf("%s url = %v", name, got)
+		}
+	}
+	if got := sc(t, s, "get_usage", `{"group_by":"token"}`); got["tokens_url"] != dash+"/dashboard/tokens" || got["url"] != dash+"/dashboard/costs" {
+		t.Errorf("token urls: %v %v", got["url"], got["tokens_url"])
+	}
+	if got := sc(t, s, "get_usage", `{}`); got["tokens_url"] != nil {
+		t.Errorf("tokens_url only for token views: %v", got["tokens_url"])
+	}
+	// unset or unusable dashboard URL: no url field at all
+	for _, bad := range []string{"", "dash.example.com", "javascript:alert(1)", "ftp://x", "https://x/?a=b"} {
+		s := New(Config{Tokens: []string{"tok-a"}, OrgID: org, DashboardURL: bad}, &fakeStore{})
+		for name := range want {
+			got := sc(t, s, name, `{"group_by":"token"}`)
+			if _, ok := got["url"]; ok {
+				t.Errorf("%q %s: url must be omitted, got %v", bad, name, got["url"])
+			}
+			if _, ok := got["tokens_url"]; ok {
+				t.Errorf("%q %s: tokens_url must be omitted", bad, name)
+			}
+		}
+	}
+}
+
+func TestCustomRange(t *testing.T) {
+	at := time.Date(2026, 3, 15, 10, 30, 0, 0, time.UTC)
+	fixedNow(t, at)
+	st := &fakeStore{}
+	s := newSrv(st)
+
+	u := sc(t, s, "get_usage", `{"from":"2026-03-01","to":"2026-03-07","token":" billing-app ","model":"m1","provider":"groq"}`)
+	if u["period"] != "custom" || u["from"] != "2026-03-01T00:00:00Z" || u["to"] != "2026-03-08T00:00:00Z" {
+		t.Errorf("date range (to date is inclusive): %v %v %v", u["period"], u["from"], u["to"])
+	}
+	if st.gotFilter != (UsageFilter{Token: "billing-app", Model: "m1", Provider: "groq"}) || st.gotOrg != org {
+		t.Errorf("filter %+v org %s", st.gotFilter, st.gotOrg)
+	}
+	if f := u["filters"].(map[string]any); f["token"] != "billing-app" || len(f) != 3 {
+		t.Errorf("filters echoed: %v", f)
+	}
+	// RFC 3339 with offset, open end and future end are both clamped to now
+	u = sc(t, s, "get_usage", `{"from":"2026-03-14T12:00:00+02:00"}`)
+	if u["from"] != "2026-03-14T10:00:00Z" || u["to"] != "2026-03-15T10:30:00Z" {
+		t.Errorf("open range: %v %v", u["from"], u["to"])
+	}
+	if u = sc(t, s, "get_usage", `{"from":"2026-03-14","to":"2026-12-31"}`); u["to"] != "2026-03-15T10:30:00Z" {
+		t.Errorf("future to not clamped: %v", u["to"])
+	}
+	// exactly the cap is fine
+	sc(t, s, "get_usage", `{"from":"2025-12-13T10:30:00Z"}`)
+
+	calls := st.storeCalls
+	for name, c := range map[string][2]string{
+		"both":         {`{"period":"7d","from":"2026-03-01"}`, "either period or from/to"},
+		"to only":      {`{"to":"2026-03-01"}`, "to needs from"},
+		"garbage":      {`{"from":"yesterday"}`, "from must be a date"},
+		"garbage to":   {`{"from":"2026-03-01","to":"03/05/2026"}`, "to must be a date"},
+		"reversed":     {`{"from":"2026-03-10","to":"2026-03-01"}`, "from must be before to"},
+		"future":       {`{"from":"2026-04-01"}`, "from must be in the past"},
+		"too long":     {`{"from":"2025-01-01","to":"2026-03-01"}`, "at most 92 days"},
+		"just over":    {`{"from":"2025-12-13T10:29:59Z"}`, "at most 92 days"},
+		"long filter":  {`{"token":"` + strings.Repeat("x", 201) + `"}`, "at most 200 characters"},
+		"number range": {`{"from":20260301}`, "invalid arguments"},
+	} {
+		for _, tool := range []string{"get_usage", "get_usage_timeseries", "get_reliability"} {
+			if tool == "get_reliability" && name == "long filter" {
+				continue
+			}
+			if got := errText(t, s, tool, c[0]); !strings.Contains(got, c[1]) {
+				t.Errorf("%s/%s: %q", tool, name, got)
+			}
+		}
+	}
+	if st.storeCalls != calls {
+		t.Errorf("invalid ranges must not reach the store (%d calls)", st.storeCalls-calls)
+	}
+}
+
+func TestUsageTimeseries(t *testing.T) {
+	at := time.Date(2026, 3, 15, 10, 30, 0, 0, time.UTC)
+	fixedNow(t, at)
+	st := &fakeStore{series: []UsageBucket{
+		{Start: time.Date(2026, 3, 14, 0, 0, 0, 0, time.UTC), UsageRow: UsageRow{Requests: 3, Errors: 1, InputTokens: 30, OutputTokens: 15, EstimatedCostUSD: 1.5}},
+		{Start: time.Date(2026, 3, 15, 0, 0, 0, 0, time.UTC), UsageRow: UsageRow{Requests: 1, EstimatedCostUSD: 0.5}},
+	}}
+	s := newSrv(st)
+
+	r := sc(t, s, "get_usage_timeseries", `{"period":"7d","token":"billing-app"}`)
+	b := r["buckets"].([]any)
+	if r["bucket"] != "day" || st.gotBucket != "day" || len(b) != 8 {
+		t.Fatalf("7d: bucket %v, %d rows", r["bucket"], len(b))
+	}
+	first, last := b[0].(map[string]any), b[7].(map[string]any)
+	if first["start"] != "2026-03-08T00:00:00Z" || first["requests"].(float64) != 0 || last["start"] != "2026-03-15T00:00:00Z" || last["requests"].(float64) != 1 {
+		t.Errorf("zero fill / order: %v ... %v", first, last)
+	}
+	if _, hasKey := first["key"]; hasKey {
+		t.Errorf("bucket rows have no key: %v", first)
+	}
+	if d := b[6].(map[string]any); d["errors"].(float64) != 1 || d["estimated_cost_usd"].(float64) != 1.5 {
+		t.Errorf("bucket: %v", d)
+	}
+	if tot := r["total"].(map[string]any); tot["requests"].(float64) != 4 || tot["estimated_cost_usd"].(float64) != 2 {
+		t.Errorf("total: %v", tot)
+	}
+	if st.gotFilter.Token != "billing-app" || st.gotOrg != org {
+		t.Errorf("filter %+v org %s", st.gotFilter, st.gotOrg)
+	}
+
+	// auto: hourly for short ranges
+	st.series = []UsageBucket{{Start: time.Date(2026, 3, 15, 9, 0, 0, 0, time.UTC), UsageRow: UsageRow{Requests: 2}}}
+	r = sc(t, s, "get_usage_timeseries", `{"period":"today"}`)
+	b = r["buckets"].([]any)
+	if r["bucket"] != "hour" || len(b) != 11 || b[9].(map[string]any)["requests"].(float64) != 2 || b[10].(map[string]any)["start"] != "2026-03-15T10:00:00Z" {
+		t.Errorf("today hourly: %v %d", r["bucket"], len(b))
+	}
+	if r = sc(t, s, "get_usage_timeseries", `{"from":"2026-03-13T10:30:00Z"}`); r["bucket"] != "hour" {
+		t.Errorf("48h auto: %v", r["bucket"])
+	}
+	if r = sc(t, s, "get_usage_timeseries", `{"from":"2026-03-13T10:29:00Z"}`); r["bucket"] != "day" {
+		t.Errorf(">48h auto: %v", r["bucket"])
+	}
+	// bucket caps: hourly up to 7 days (169 rows), daily up to 92 days (93 rows)
+	if r = sc(t, s, "get_usage_timeseries", `{"period":"7d","bucket":"hour"}`); len(r["buckets"].([]any)) != 169 {
+		t.Errorf("7d hourly rows: %d", len(r["buckets"].([]any)))
+	}
+	if r = sc(t, s, "get_usage_timeseries", `{"from":"2025-12-13T10:30:00Z","bucket":"day"}`); len(r["buckets"].([]any)) != 93 {
+		t.Errorf("92d daily rows: %d", len(r["buckets"].([]any)))
+	}
+	calls := st.storeCalls
+	if got := errText(t, s, "get_usage_timeseries", `{"period":"30d","bucket":"hour"}`); !strings.Contains(got, "at most 7 days") {
+		t.Errorf("hourly cap: %q", got)
+	}
+	if got := errText(t, s, "get_usage_timeseries", `{"bucket":"minute"}`); !strings.Contains(got, "bucket must be one of") {
+		t.Errorf("bad bucket: %q", got)
+	}
+	if st.storeCalls != calls {
+		t.Error("rejected bucket reached the store")
+	}
+	st.err = errors.New("pq: secret-host down")
+	if got := errText(t, s, "get_usage_timeseries", `{}`); strings.Contains(got, "secret-host") {
+		t.Errorf("leak: %q", got)
+	}
+}
+
+func TestReliability(t *testing.T) {
+	at := time.Date(2026, 3, 15, 10, 30, 0, 0, time.UTC)
+	fixedNow(t, at)
+	st := &fakeStore{}
+	s := newSrv(st)
+	r := sc(t, s, "get_reliability", `{}`)
+	if r["period"] != "7d" || !st.gotFrom.Equal(at.AddDate(0, 0, -7)) || st.gotOrg != org {
+		t.Errorf("default window: %v from %v org %s", r["period"], st.gotFrom, st.gotOrg)
+	}
+	sum := r["summary"].(map[string]any)
+	if sum["error_rate"].(float64) != 0.2 || sum["failover_requests"].(float64) != 3 || sum["recovered_by_failover"].(float64) != 2 ||
+		sum["success_latency_ms"].(map[string]any)["p95"].(float64) != 300 {
+		t.Errorf("summary: %v", sum)
+	}
+	if f := r["attempt_failures"].([]any)[0].(map[string]any); f["provider"] != "groq" || f["error_type"] != "rate_limit" || f["count"].(float64) != 3 {
+		t.Errorf("failures: %v", f)
+	}
+	if e := r["final_errors"].([]any)[0].(map[string]any); e["error_code"] != "rate_limit_exceeded" || e["http_status"].(float64) != 429 {
+		t.Errorf("final errors: %v", e)
+	}
+	if p := r["providers"].([]any)[0].(map[string]any); p["attempts_error"].(float64) != 3 || p["success_latency_ms"] != nil {
+		t.Errorf("providers: %v", p)
+	}
+	if r = sc(t, s, "get_reliability", `{"from":"2026-03-10","to":"2026-03-11"}`); r["period"] != "custom" || r["to"] != "2026-03-12T00:00:00Z" {
+		t.Errorf("custom: %v", r)
+	}
+	if got := errText(t, s, "get_reliability", `{"limit":51}`); !strings.Contains(got, "between 1 and 50") {
+		t.Errorf("limit: %q", got)
+	}
+	st.err = errors.New("pq: secret-host down")
+	if got := errText(t, s, "get_reliability", `{}`); strings.Contains(got, "secret-host") {
+		t.Errorf("leak: %q", got)
+	}
+}
+
+func TestCreditsRunout(t *testing.T) {
+	at := time.Date(2026, 3, 15, 12, 0, 0, 0, time.UTC) // balance polled 2h earlier
+	fixedNow(t, at)
+	st := &fakeStore{burn: map[string]KeyBurn{
+		"k-main": {CostUSD: 3.5, First: at.AddDate(0, 0, -30)}, // 0.5/day over the full 7 days
+		"k-bad":  {CostUSD: 9, First: at.AddDate(0, 0, -30)},   // no balance -> no estimate
+	}}
+	s := newSrv(st)
+	r := sc(t, s, "get_credits", `{}`)
+	if !st.gotFrom.Equal(at.AddDate(0, 0, -7)) || !st.gotTo.Equal(at) || st.gotOrg != org {
+		t.Errorf("burn window %v..%v org %s", st.gotFrom, st.gotTo, st.gotOrg)
+	}
+	if m, _ := r["runout_method"].(string); !strings.Contains(m, "ESTIMATE") {
+		t.Errorf("method must be labelled an estimate: %q", m)
+	}
+	keys := r["keys"].([]any)
+	main := keys[0].(map[string]any)
+	ro := main["runout_estimate"].(map[string]any)
+	// 4.5 remaining / 0.5 per day = 9 days from the poll at 10:00 -> 2026-03-24, 8.9 days from now
+	if ro["estimate"] != true || ro["burn_usd_per_day"].(float64) != 0.5 || ro["basis_days"].(float64) != 7 ||
+		ro["days_left"].(float64) != 8.9 || ro["runout_date"] != "2026-03-24" {
+		t.Errorf("runout: %v", ro)
+	}
+	for _, i := range []int{1, 2} {
+		k := keys[i].(map[string]any)
+		if v, ok := k["runout_estimate"]; !ok || v != nil {
+			t.Errorf("%v: runout_estimate must be null, got %v", k["label"], v)
+		}
+	}
+	// internal key ids never leave the server
+	if body := post(s, "tok-a", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_credits","arguments":{}}}`).Body.String(); strings.Contains(body, "k-main") {
+		t.Errorf("key id leaked: %s", body)
+	}
+
+	// a key first used 2 days ago is averaged over 2 days, not 7
+	st.burn = map[string]KeyBurn{"k-main": {CostUSD: 3, First: at.AddDate(0, 0, -2)}}
+	ro = sc(t, s, "get_credits", `{}`)["keys"].([]any)[0].(map[string]any)["runout_estimate"].(map[string]any)
+	if ro["burn_usd_per_day"].(float64) != 1.5 || ro["basis_days"].(float64) != 2 {
+		t.Errorf("short history: %v", ro)
+	}
+	// no recent spend: no estimate
+	st.burn = nil
+	if v := sc(t, s, "get_credits", `{}`)["keys"].([]any)[0].(map[string]any)["runout_estimate"]; v != nil {
+		t.Errorf("no burn: %v", v)
+	}
+	st.err = errors.New("pq: secret-host down")
+	if got := errText(t, s, "get_credits", `{}`); strings.Contains(got, "secret-host") {
+		t.Errorf("leak: %q", got)
+	}
+}
+
+func TestEstimateRunoutEdges(t *testing.T) {
+	at := time.Date(2026, 3, 15, 12, 0, 0, 0, time.UTC)
+	f := func(v float64) *float64 { return &v }
+	burn := KeyBurn{CostUSD: 7, First: at.AddDate(0, 0, -10)}
+	if r := estimateRunout(KeyInfo{RemainingUSD: f(0), BalanceStatus: "exhausted"}, burn, at); r == nil || r.DaysLeft != 0 || r.RunoutDate != "2026-03-15" {
+		t.Errorf("exhausted: %+v", r)
+	}
+	if r := estimateRunout(KeyInfo{RemainingUSD: f(5), BalanceStatus: "error"}, burn, at); r != nil {
+		t.Errorf("stale balance after a failed poll must give no estimate: %+v", r)
+	}
+	if r := estimateRunout(KeyInfo{RemainingUSD: f(1e12), BalanceStatus: "ok"}, KeyBurn{CostUSD: 1e-9}, at); r == nil || r.DaysLeft != 3650 {
+		t.Errorf("huge: %+v", r)
+	}
+	// stale poll already past the projected run-out: 0 days left, never negative
+	if r := estimateRunout(KeyInfo{RemainingUSD: f(1), BalanceStatus: "ok", BalancePolledAt: "2026-03-01T00:00:00Z"}, burn, at); r == nil || r.DaysLeft != 0 {
+		t.Errorf("stale: %+v", r)
 	}
 }
