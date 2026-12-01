@@ -91,8 +91,9 @@ for svc in router0-gateway router0-dashboard; do
     --member "serviceAccount:${DEPLOY_SA}" --role roles/run.admin >/dev/null
 done
 
-# ---- Secrets (created once; NEVER overwritten: rotating AES_KEY would make every
-# stored provider key undecryptable) ----------------------------------------------
+# ---- Secrets (created once; NEVER overwritten: replacing AES_KEY in place would make
+# every stored provider key undecryptable; rotate it with the AES_KEY_PREVIOUS
+# procedure in deploy/README.md) ---------------------------------------------------
 secret_exists() { g secrets describe "$1" >/dev/null 2>&1; }
 create_secret() { # name, value
   if secret_exists "$1"; then echo "  secret $1 exists (kept)"; return; fi
@@ -142,10 +143,17 @@ fi
 
 say "Runtime SA may read the secrets"
 RUNTIME_SECRETS=(router0-aes-key router0-jwt-secret router0-nextauth-secret router0-database-url router0-mcp-token router0-zer0-client-secret)
+# AES key rotation (deploy/README.md): router0-aes-key-previous exists only during a rotation.
+if secret_exists router0-aes-key-previous; then RUNTIME_SECRETS+=(router0-aes-key-previous); fi
 for s in "${RUNTIME_SECRETS[@]}"; do
   g secrets add-iam-policy-binding "$s" --member "serviceAccount:${RUNTIME_SA}" \
     --role roles/secretmanager.secretAccessor >/dev/null
 done
+# The deploy workflow mounts AES_KEY_PREVIOUS only when router0-aes-key-previous exists, so the
+# deploy SA may read that one secret's metadata (not its value), whether or not it exists yet.
+g projects add-iam-policy-binding "$PROJECT_ID" --member "serviceAccount:${DEPLOY_SA}" \
+  --role roles/secretmanager.viewer \
+  --condition="expression=resource.name == \"projects/${PROJECT_NUMBER}/secrets/router0-aes-key-previous\",title=router0-aes-key-previous-metadata" >/dev/null
 
 say "Workload Identity Federation for GitHub repo ${GITHUB_REPO}"
 g iam workload-identity-pools describe "$POOL" --location global >/dev/null 2>&1 || \

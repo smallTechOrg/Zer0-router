@@ -84,7 +84,7 @@ The stack is kept (binding user decision: extend, do not rewrite), with one remo
 | Database | **PostgreSQL 14+** via **pgx v5**, raw SQL, no ORM. Dev/test: the developer's local Homebrew `postgresql@14` on `127.0.0.1:5432` | Already used; the **only** shared store. Relational integrity for org → keys → catalog → logs; also holds key cooldown state (`provider_key_state`). All migrations use only PG ≤ 14 features (checked: no `MERGE`, no `NULLS NOT DISTINCT`, no SQL/JSON constructors; `gen_random_uuid()` is core since PG 13). |
 | Migrations | **golang-migrate**, numbered SQL files run at startup | Already used; Phase 1 adds `000014`–`000019`. |
 | In-process state | Go `sync.Map` / small TTL+LRU cache in `internal/cache` (no external dependency) | Token cache (30 s TTL, explicit invalidation on revoke), key-state read cache (2 s TTL, write-through), catalog-refresh mutexes and on-demand miss debounce (in memory). |
-| Encryption | **AES-256-GCM** (stdlib) with `AES_KEY` env | Already built; provider keys decrypted only in memory per attempt. |
+| Encryption | **AES-256-GCM** (stdlib) with `AES_KEY` env (optional `AES_KEY_PREVIOUS` during rotation) | Already built; provider keys decrypted only in memory per attempt. Rotation: deploy/README.md. |
 | Metrics | **prometheus/client_golang** | Already used; metric names renamed `router0_*`. |
 | Logging | **log/slog** JSON | Already used. |
 | Tests | stdlib `testing` + `net/http/httptest` mock providers, against local Postgres database `router0_test` | Phase 1 gate must run with no real provider keys and nothing but local Postgres. |

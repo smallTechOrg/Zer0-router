@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zer0-router/zer0/internal/db"
+	"github.com/zer0-router/zer0/internal/keys"
 	"github.com/zer0-router/zer0/internal/metadata"
 	"github.com/zer0-router/zer0/internal/providers"
 	"github.com/zer0-router/zer0/internal/server"
@@ -33,8 +34,11 @@ func main() {
 	port := envOrDefault("PORT", "8080")
 	databaseURL := mustEnv("DATABASE_URL")
 	jwtSecret := mustEnv("JWT_SECRET")
-	if len(os.Getenv("AES_KEY")) != 64 {
-		slog.Error("AES_KEY must be 64 hex chars (openssl rand -hex 32)")
+	// AES_KEY encrypts stored provider keys. AES_KEY_PREVIOUS (optional) is the key
+	// being rotated out: decrypt falls back to it and startup re-encrypts with AES_KEY.
+	aesPreviousSet, err := keys.ValidateKeyConfig()
+	if err != nil {
+		slog.Error("encryption key config invalid (each key is 64 hex chars: openssl rand -hex 32)", "error", err)
 		os.Exit(1)
 	}
 
@@ -71,6 +75,18 @@ func main() {
 		os.Exit(1)
 	}
 	slog.Info("migrations: up to date")
+
+	// ── AES key rotation ─────────────────────────────────────────────────────
+	// With AES_KEY_PREVIOUS set, rewrite every value still under the previous key
+	// with AES_KEY. Counts only are logged. A failure is not fatal: decryption
+	// keeps falling back to the previous key, and the next start retries.
+	if aesPreviousSet {
+		if _, err := keys.ReencryptAll(ctx, pool); err != nil {
+			slog.Error("aes rotation: re-encryption incomplete; keep AES_KEY_PREVIOUS set", "error", err)
+		} else {
+			slog.Info("aes rotation: re-encryption pass complete; remove AES_KEY_PREVIOUS once undecryptable is 0")
+		}
+	}
 	slog.Info("providers: registered", "providers", providers.ValidProviders())
 
 	// ── Gateway ──────────────────────────────────────────────────────────────

@@ -33,9 +33,9 @@ The script is idempotent. It enables APIs, creates the Artifact Registry repo,
 the deploy/runtime service accounts, the Secret Manager secrets (`router0-aes-key`,
 `router0-jwt-secret`, `router0-nextauth-secret`, `router0-database-url`,
 `router0-mcp-token` and `router0-zer0-client-secret`), the GitHub OIDC trust, and sets the repository variables
-the workflow reads. Existing secrets are never overwritten: **do not rotate
-`router0-aes-key`** unless you are happy to lose every stored provider key
-(they are AES-GCM encrypted with it).
+the workflow reads. Existing secrets are never overwritten: **never replace
+`router0-aes-key` in place**, or every stored provider key (AES-GCM encrypted with it) is
+lost. Rotate it as in [Rotating AES_KEY](#rotating-aes_key).
 
 ## Deploy
 
@@ -44,6 +44,48 @@ both images, deploys the gateway (migrations run on startup), smoke-tests
 `/health` and checks `/auth/config` reports Sign in with Google, then builds the dashboard with the gateway URL baked in (Next bakes
 proxy rewrites at build time), deploys it, smoke-tests its sign-in page `/auth/login`, and prints
 both URLs in the run summary.
+
+## Rotating AES_KEY
+
+`AES_KEY` encrypts every stored provider key (`provider_keys` and `admin_provider_keys`,
+columns `ciphertext`/`nonce`). Rotate it with the optional `AES_KEY_PREVIOUS` env var
+(same format: 64 hex chars). Decryption tries `AES_KEY`, then `AES_KEY_PREVIOUS`;
+encryption always uses `AES_KEY`. When `AES_KEY_PREVIOUS` is set, the gateway re-encrypts at
+startup every value that only the previous key opens, one transaction per table, and logs
+counts per table (`aes rotation: table done` with `scanned`, `reencrypted`,
+`already_current`, `undecryptable`). Values neither key opens are left as they are and
+counted. The pass is idempotent, so every restart during a rotation is safe.
+
+The workflow mounts `AES_KEY_PREVIOUS` from Secret Manager secret
+`router0-aes-key-previous` only while that secret exists (it checks the secret's metadata,
+never its value). Run `deploy/gcp-bootstrap.sh` once after pulling this change, so the deploy
+SA may read that secret's metadata; without it the workflow warns and does not mount it.
+
+1. **PREVIOUS = old.** Copy the current key into the new secret, then let the runtime SA read it
+   (the value goes through a pipe, never to your terminal or shell history):
+   ```bash
+   gcloud secrets versions access latest --secret router0-aes-key |
+     gcloud secrets create router0-aes-key-previous --replication-policy automatic --data-file=-
+   gcloud secrets add-iam-policy-binding router0-aes-key-previous \
+     --member "serviceAccount:<runtime SA>" --role roles/secretmanager.secretAccessor
+   ```
+   Run **Deploy**. The log shows `AES_KEY_PREVIOUS: mounting secret`. Both keys are equal, so
+   the pass rewrites nothing. Do this before step 2: Cloud Run reads `:latest` at instance
+   start, and an instance must never get the new `AES_KEY` without `AES_KEY_PREVIOUS`.
+2. **KEY = new.**
+   `openssl rand -hex 32 | tr -d '\n' | gcloud secrets versions add router0-aes-key --data-file=-`
+3. **Deploy.** Run **Deploy** again, so a new instance starts with both keys and re-encrypts.
+4. **Check the counts.**
+   `gcloud logging read 'resource.labels.service_name="router0-gateway" AND jsonPayload.msg:"aes rotation"' --limit 20`.
+   Every table should show `reencrypted` = the rows under the old key and `undecryptable` = 0
+   (or the same count as before the rotation). If a table failed, the log says
+   `re-encryption incomplete`; fix the cause and restart. Keep `AES_KEY_PREVIOUS` until it is clean.
+5. **Remove PREVIOUS.** `gcloud secrets delete router0-aes-key-previous`, run **Deploy** (the log
+   shows `secret router0-aes-key-previous not present`), and disable the old version of
+   `router0-aes-key` (`gcloud secrets versions disable <old version> --secret router0-aes-key`).
+
+Outside Cloud Run it is the same: set `AES_KEY_PREVIOUS=<old>` and `AES_KEY=<new>`, restart,
+check the counts in the log, then unset `AES_KEY_PREVIOUS` and restart.
 
 ## Runtime choices (and why)
 
