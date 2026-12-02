@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
@@ -34,15 +35,51 @@ type ToolCall struct {
 	Function ToolCallFunction `json:"function"`
 }
 
+// ImageURL is the OpenAI image_url object of an image content part. URL is a
+// "data:image/<type>;base64,<data>" URL or an http(s) URL. Detail ("auto",
+// "low", "high") is forwarded to OpenAI-compatible providers as-is.
+type ImageURL struct {
+	URL    string `json:"url"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// ContentPart is one OpenAI content part: {"type":"text","text":…} or
+// {"type":"image_url","image_url":{…}}.
+type ContentPart struct {
+	Type     string    `json:"type"`
+	Text     string    `json:"text,omitempty"`
+	ImageURL *ImageURL `json:"image_url,omitempty"`
+}
+
 // ChatMessage is a single message in the conversation.
 // Content is a string for text-only messages; ToolCalls is populated for
 // assistant messages that invoke tools; ToolCallID identifies tool-result messages.
+//
+// Parts is set only when a (user) message carries at least one image: it holds
+// the message's text and image parts in the caller's order, and Content still
+// holds the message's text parts joined with "\n". Text-only messages never set
+// Parts, so their wire format is the plain string it always was. Parts is never
+// decoded from provider responses.
 type ChatMessage struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content,omitempty"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	Name       string     `json:"name,omitempty"`
+	Role       string        `json:"role"`
+	Content    string        `json:"content,omitempty"`
+	ToolCalls  []ToolCall    `json:"tool_calls,omitempty"`
+	ToolCallID string        `json:"tool_call_id,omitempty"`
+	Name       string        `json:"name,omitempty"`
+	Parts      []ContentPart `json:"-"`
+}
+
+// MarshalJSON writes the OpenAI wire form: content is the Parts array when the
+// message has parts, else the plain string (omitted when empty, as before).
+func (m ChatMessage) MarshalJSON() ([]byte, error) {
+	type plain ChatMessage
+	if len(m.Parts) == 0 {
+		return json.Marshal(plain(m))
+	}
+	return json.Marshal(struct {
+		plain
+		Content []ContentPart `json:"content"`
+	}{plain(m), m.Parts})
 }
 
 // ChatRequest is the unified request format passed to providers.

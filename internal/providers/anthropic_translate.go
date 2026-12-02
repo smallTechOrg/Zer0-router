@@ -16,6 +16,71 @@ type anthropicBlock struct {
 	Input     json.RawMessage `json:"input,omitempty"`
 	ToolUseID string          `json:"tool_use_id,omitempty"`
 	Content   *string         `json:"content,omitempty"`
+	Source    *anthropicImage `json:"source,omitempty"`
+}
+
+// anthropicImage is an image block source: {"type":"base64","media_type","data"}
+// or {"type":"url","url"}.
+type anthropicImage struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type,omitempty"`
+	Data      string `json:"data,omitempty"`
+	URL       string `json:"url,omitempty"`
+}
+
+// anthropicImageTypes are the media types the Messages API accepts for images.
+var anthropicImageTypes = map[string]bool{"image/jpeg": true, "image/png": true, "image/gif": true, "image/webp": true}
+
+// anthropicImageBlock maps an OpenAI image_url (data: or http(s) URL) to an
+// Anthropic image block. The handler has already validated the URL's shape.
+func anthropicImageBlock(u *ImageURL) (anthropicBlock, error) {
+	if u == nil {
+		return anthropicBlock{}, badRequest("invalid_image", "image_url part is missing its url")
+	}
+	if rest, ok := strings.CutPrefix(u.URL, "data:"); ok {
+		meta, data, ok := strings.Cut(rest, ",")
+		mt, isB64 := strings.CutSuffix(meta, ";base64")
+		mt = strings.ToLower(strings.TrimSpace(mt))
+		if mt == "image/jpg" {
+			mt = "image/jpeg"
+		}
+		if !ok || !isB64 || data == "" {
+			return anthropicBlock{}, badRequest("invalid_image", "image data URLs must be base64: data:image/<type>;base64,<data>")
+		}
+		if !anthropicImageTypes[mt] {
+			return anthropicBlock{}, badRequest("unsupported_image_type", "Anthropic accepts image/jpeg, image/png, image/gif and image/webp images, not "+mt)
+		}
+		return anthropicBlock{Type: "image", Source: &anthropicImage{Type: "base64", MediaType: mt, Data: data}}, nil
+	}
+	return anthropicBlock{Type: "image", Source: &anthropicImage{Type: "url", URL: u.URL}}, nil
+}
+
+// anthropicUserBlocks keeps the caller's text/image order.
+func anthropicUserBlocks(m ChatMessage) ([]anthropicBlock, error) {
+	if len(m.Parts) == 0 {
+		if m.Content == "" {
+			return nil, nil
+		}
+		return []anthropicBlock{{Type: "text", Text: m.Content}}, nil
+	}
+	blocks := make([]anthropicBlock, 0, len(m.Parts))
+	for _, p := range m.Parts {
+		switch p.Type {
+		case "text":
+			if p.Text != "" {
+				blocks = append(blocks, anthropicBlock{Type: "text", Text: p.Text})
+			}
+		case "image_url":
+			b, err := anthropicImageBlock(p.ImageURL)
+			if err != nil {
+				return nil, err
+			}
+			blocks = append(blocks, b)
+		default:
+			return nil, badRequest("unsupported_content", "unsupported content part type")
+		}
+	}
+	return blocks, nil
 }
 
 type anthropicMessage struct {
@@ -95,9 +160,11 @@ func buildAnthropicBody(req *ChatRequest, stream bool) ([]byte, error) {
 				system = append(system, m.Content)
 			}
 		case "user":
-			if m.Content != "" {
-				add("user", anthropicBlock{Type: "text", Text: m.Content})
+			blocks, err := anthropicUserBlocks(m)
+			if err != nil {
+				return nil, err
 			}
+			add("user", blocks...)
 		case "assistant":
 			var blocks []anthropicBlock
 			if m.Content != "" {

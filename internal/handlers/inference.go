@@ -1,12 +1,15 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -25,7 +28,10 @@ import (
 )
 
 const (
-	maxRequestBody   = 10 << 20
+	// maxRequestBody caps the JSON body. 20 MiB fits ~14 MiB of images after
+	// base64 (a few typical images; Anthropic caps each image at 5 MB and a
+	// request at 32 MB) while staying under Cloud Run's 32 MiB request limit.
+	maxRequestBody   = 20 << 20
 	providersHeader  = "X-Router0-Providers"
 	statusClientGone = 499 // logged only; nothing is written to a departed client
 )
@@ -136,36 +142,84 @@ type chatRequest struct {
 	User           string           `json:"user"`
 }
 
-var errUnsupportedContent = fmt.Errorf("unsupported content part")
+// contentError is a 400 for message content that router0 rejects before routing.
+type contentError struct{ code, msg string }
 
-// flattenContent turns a string or an array of text parts into a string.
-func flattenContent(raw json.RawMessage) (string, error) {
-	t := strings.TrimSpace(string(raw))
-	if t == "" || t == "null" {
-		return "", nil
+func (e *contentError) Error() string { return e.msg }
+
+var (
+	errUnsupportedContent = &contentError{"unsupported_content", "Content parts must be of type text or image_url"}
+	errImageRole          = &contentError{"unsupported_content", "Image parts are only supported in user messages"}
+	errInvalidImage       = &contentError{"invalid_image", "image_url.url must be a data:image/<type>;base64,<data> URL or an http(s) URL"}
+)
+
+// inPart is one OpenAI content part as received.
+type inPart struct {
+	Type     string `json:"type"`
+	Text     string `json:"text"`
+	ImageURL *struct {
+		URL    string `json:"url"`
+		Detail string `json:"detail"`
+	} `json:"image_url"`
+}
+
+// validImageURL accepts data:image/<type>;base64,<data> and http(s) URLs.
+// The base64 payload itself is not decoded here: the provider validates it.
+func validImageURL(u string) bool {
+	if rest, ok := strings.CutPrefix(u, "data:"); ok {
+		meta, data, ok := strings.Cut(rest, ",")
+		mt, isB64 := strings.CutSuffix(meta, ";base64")
+		return ok && isB64 && data != "" && strings.HasPrefix(strings.ToLower(mt), "image/") && len(mt) > len("image/")
+	}
+	pu, err := url.Parse(u)
+	return err == nil && (pu.Scheme == "http" || pu.Scheme == "https") && pu.Host != ""
+}
+
+// parseContent turns a string or an array of content parts into the message
+// text (text parts joined with "\n", as before) and, only when the array holds
+// an image, the ordered parts. Text-only content never yields parts, so text
+// requests reach providers exactly as before.
+func parseContent(raw json.RawMessage) (string, []providers.ContentPart, error) {
+	t := bytes.TrimSpace(raw) // no copy: content may hold megabytes of base64
+	if len(t) == 0 || string(t) == "null" {
+		return "", nil, nil
 	}
 	if t[0] == '"' {
 		var s string
 		if err := json.Unmarshal(raw, &s); err != nil {
-			return "", err
+			return "", nil, err
 		}
-		return s, nil
+		return s, nil, nil
 	}
-	var parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+	var in []inPart
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return "", nil, err
 	}
-	if err := json.Unmarshal(raw, &parts); err != nil {
-		return "", err
-	}
-	texts := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if p.Type != "text" {
-			return "", errUnsupportedContent
+	texts := make([]string, 0, len(in))
+	parts := make([]providers.ContentPart, 0, len(in))
+	images := 0
+	for _, p := range in {
+		switch p.Type {
+		case "text":
+			texts = append(texts, p.Text)
+			if p.Text != "" {
+				parts = append(parts, providers.ContentPart{Type: "text", Text: p.Text})
+			}
+		case "image_url":
+			if p.ImageURL == nil || !validImageURL(strings.TrimSpace(p.ImageURL.URL)) {
+				return "", nil, errInvalidImage
+			}
+			images++
+			parts = append(parts, providers.ContentPart{Type: "image_url",
+				ImageURL: &providers.ImageURL{URL: strings.TrimSpace(p.ImageURL.URL), Detail: p.ImageURL.Detail}})
+		default:
+			return "", nil, errUnsupportedContent
 		}
-		texts = append(texts, p.Text)
 	}
-	return strings.Join(texts, "\n"), nil
+	if images == 0 {
+		parts = nil
+	}
+	return strings.Join(texts, "\n"), parts, nil
 }
 
 func parseStop(raw json.RawMessage) []string {
@@ -190,11 +244,14 @@ func parseStop(raw json.RawMessage) []string {
 func (cr *chatRequest) toProvider() (*providers.ChatRequest, error) {
 	msgs := make([]providers.ChatMessage, 0, len(cr.Messages))
 	for _, m := range cr.Messages {
-		c, err := flattenContent(m.Content)
+		c, parts, err := parseContent(m.Content)
 		if err != nil {
 			return nil, err
 		}
-		msgs = append(msgs, providers.ChatMessage{Role: m.Role, Content: c, ToolCalls: m.ToolCalls, ToolCallID: m.ToolCallID, Name: m.Name})
+		if len(parts) > 0 && m.Role != "user" {
+			return nil, errImageRole
+		}
+		msgs = append(msgs, providers.ChatMessage{Role: m.Role, Content: c, Parts: parts, ToolCalls: m.ToolCalls, ToolCallID: m.ToolCallID, Name: m.Name})
 	}
 	mt := cr.MaxTokens
 	if mt == 0 {
@@ -328,6 +385,12 @@ func (h *InferenceHandler) ChatCompletions(w http.ResponseWriter, r *http.Reques
 	var cr chatRequest
 	body := http.MaxBytesReader(w, r.Body, maxRequestBody)
 	if err := json.NewDecoder(body).Decode(&cr); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeOpenAIError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large",
+				fmt.Sprintf("Request body exceeds %d MiB", maxRequestBody>>20), "", nil)
+			return
+		}
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body is not valid JSON", "", nil)
 		return
 	}
@@ -338,14 +401,16 @@ func (h *InferenceHandler) ChatCompletions(w http.ResponseWriter, r *http.Reques
 	}
 	base, err := cr.toProvider()
 	if err != nil {
-		msg := "Message content must be a string or an array of text parts"
+		msg := "Message content must be a string or an array of text and image_url parts"
 		code := "invalid_json"
-		if err == errUnsupportedContent {
-			msg, code = "Only text content parts are supported", "unsupported_content"
+		var ce *contentError
+		if errors.As(err, &ce) {
+			msg, code = ce.msg, ce.code
 		}
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", code, msg, "messages", nil)
 		return
 	}
+	cr.Messages = nil // the raw content (possibly megabytes of base64) is no longer needed
 	rs.requested, rs.stream = cr.Model, cr.Stream
 	rs.canonical = cr.Model
 

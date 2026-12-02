@@ -75,6 +75,7 @@ Request translation (OpenAI → Anthropic Messages):
 |--------|-----------|
 | `system` / `developer` messages | concatenated into top-level `system` (string), in order |
 | `user` string content | `{"role":"user","content":[{"type":"text","text":…}]}` |
+| (P6) `user` content parts with images | blocks in the caller's order: `text` → `{"type":"text",…}` (empty ones dropped); `image_url` data URL → `{"type":"image","source":{"type":"base64","media_type":…,"data":…}}`; `http(s)` URL → `{"type":"image","source":{"type":"url","url":…}}`. Media types other than jpeg/png/gif/webp → `400 unsupported_image_type` before calling |
 | `assistant` content + `tool_calls[]` | `{"role":"assistant","content":[{"type":"text",…}?, {"type":"tool_use","id":tc.id,"name":tc.function.name,"input":<JSON-parsed arguments>}…]}`; unparseable arguments → `400 bad_request` before calling (not failover-worthy, but failover still proceeds per brief) |
 | `tool` messages (`tool_call_id`, content) | `{"type":"tool_result","tool_use_id":…,"content":…}` blocks; consecutive tool messages merged into one `user` message |
 | Consecutive same-role messages | merged (Anthropic requires alternation) |
@@ -106,6 +107,10 @@ Thin adapter over `openai_compat.go` in `internal/providers/meshapi.go`, self-re
 - Mesh may front non-chat models; the catalog's kind classification filters them from `/v1/models`.
 - Classification: generic rules, no `Classifier` override until Mesh's error shapes are verified (error-classification.md).
 
+### Phase 6 — Image input
+
+`ChatMessage.Parts` holds a user message's ordered `text`/`image_url` parts when it carries an image (text-only messages never set it). OpenAI-compatible adapters (Groq, OpenRouter, Mesh API, NVIDIA, Together, Baseten) send `content` as that parts array via `ChatMessage.MarshalJSON`; Gemini's `googleBuildReq` does the same. Anthropic translates to `image` blocks (table above). No adapter drops an image: an upstream that cannot take one answers 400, which is a `bad_request` attempt (failover proceeds; all rejected → `400 upstream_rejected_request`).
+
 ## Success Criteria
 
 - [ ] Phase 1 unit (httptest): Groq and OpenRouter `Complete` and `Stream` produce the expected `ChatResponse`/chunks, including tool-call deltas with indices and the final usage chunk.
@@ -113,6 +118,7 @@ Thin adapter over `openai_compat.go` in `internal/providers/meshapi.go`, self-re
 - [ ] Phase 1 unit: OpenRouter `ListModels` hits `OPENROUTER_BASE_URL/models` and returns paid and `:free` models.
 - [ ] Phase 1 unit: a 16 KB single SSE line (large tool arguments) is parsed.
 - [ ] Phase 2 unit: Anthropic translation golden tests: (a) system + user; (b) assistant with 2 tool_calls + 2 tool results → one assistant message with 2 `tool_use` blocks and one user message with 2 `tool_result` blocks; (c) every `tool_choice` mapping; (d) response with text + tool_use → OpenAI message with `content` and `tool_calls`, `finish_reason: tool_calls`.
+- [ ] Phase 6 unit: image parts marshal in order for OpenAI-compatible providers and Gemini; text-only messages still marshal `content` as a string; Anthropic gets base64 and URL `image` blocks interleaved with text, after any `tool_result` blocks in the same user message; unsupported media types are a `bad_request` before the call.
 - [ ] Phase 2 unit: recorded Anthropic SSE fixture with text then a tool_use whose JSON arrives in 3 `input_json_delta`s → OpenAI chunks whose concatenated `arguments` parse to the original object.
 - [ ] Phase 2 unit (Mesh): request goes to `POST {MESHAPI_BASE_URL}/chat/completions` with `Authorization: Bearer rsk_…` and the vendor-prefixed `model` unchanged; `ListModels` parses a fixture listing containing `mistral/mistral-7b-instruct-v0`; a streamed tool-call fixture yields indexed deltas and a final usage chunk; alias `aifiesta` resolves to `meshapi` in `providers.CanonicalName`.
 - [ ] Phase 2 integration (tool calling, the user's priority): an OpenAI-SDK-style agent loop (tools → `tool_calls` → `tool` message → final answer; parallel calls; two rounds; non-stream and stream) through router0 to the mock Groq, OpenRouter, Anthropic, Gemini, and Mesh servers gives the same final OpenAI-shaped output on every flavour (`TestPhase2_AgentLoopToolCalling`, `TestPhase2_AgentLoopToolCallingStream`).

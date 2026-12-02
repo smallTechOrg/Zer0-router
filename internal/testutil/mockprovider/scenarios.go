@@ -214,6 +214,36 @@ type anBlock struct {
 	Input     json.RawMessage `json:"input"`
 	ToolUseID string          `json:"tool_use_id"`
 	Content   json.RawMessage `json:"content"`
+	Source    *struct {
+		Type      string `json:"type"`
+		MediaType string `json:"media_type"`
+		Data      string `json:"data"`
+		URL       string `json:"url"`
+	} `json:"source"`
+}
+
+// anImageTypes are the image media types the real Messages API accepts.
+var anImageTypes = map[string]bool{"image/jpeg": true, "image/png": true, "image/gif": true, "image/webp": true}
+
+// checkAnImage validates an image block the way the Messages API does
+// (source base64 with a supported media_type and data, or source url).
+func checkAnImage(b anBlock) error {
+	if b.Source == nil {
+		return fmt.Errorf("image block needs a source")
+	}
+	switch b.Source.Type {
+	case "base64":
+		if !anImageTypes[b.Source.MediaType] || b.Source.Data == "" || strings.HasPrefix(b.Source.Data, "data:") {
+			return fmt.Errorf("image source.base64 needs a supported media_type and raw base64 data")
+		}
+	case "url":
+		if !strings.HasPrefix(b.Source.URL, "http://") && !strings.HasPrefix(b.Source.URL, "https://") {
+			return fmt.Errorf("image source.url must be an http(s) URL")
+		}
+	default:
+		return fmt.Errorf("image source.type must be base64 or url")
+	}
+	return nil
 }
 
 type anMsg struct {
@@ -282,6 +312,19 @@ func analyseAnthropic(req *anRequest) (string, int, error) {
 			return "", 0, fmt.Errorf("messages[%d]: %v", i, err)
 		}
 		ms[i] = parsed{m.Role, bs}
+		for j, b := range bs {
+			if b.Type == "image" {
+				if m.Role != "user" {
+					return "", 0, fmt.Errorf("messages[%d].content[%d]: image blocks are only allowed in user messages", i, j)
+				}
+				if err := checkAnImage(b); err != nil {
+					return "", 0, fmt.Errorf("messages[%d].content[%d]: %v", i, j, err)
+				}
+			}
+			if b.Type == "text" && b.Text == "" {
+				return "", 0, fmt.Errorf("messages[%d].content[%d]: text content blocks must be non-empty", i, j)
+			}
+		}
 		if m.Role == "user" {
 			hasText := false
 			for _, b := range bs {

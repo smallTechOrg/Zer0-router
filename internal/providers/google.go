@@ -181,6 +181,8 @@ func googleBuildReq(req *ChatRequest, stream bool) googleWireReq {
 			if wm.Name == "" && m.ToolCallID != "" {
 				wm.Name = callNames[m.ToolCallID]
 			}
+		case len(m.Parts) > 0:
+			wm.Content = m.Parts // OpenAI content parts (text + image_url), order kept
 		default:
 			wm.Content = m.Content
 		}

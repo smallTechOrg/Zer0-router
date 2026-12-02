@@ -25,7 +25,9 @@ Request headers:
 | `Authorization: Bearer r0-sk-…` | yes | Service token |
 | `X-Router0-Providers: groq,openrouter` | no | Restricts AND orders providers for this request, overriding org priority. Case-insensitive; whitespace ignored; Provider aliases are accepted: `gemini` → `google`, and (Assumed) `aifiesta` / `mesh` → `meshapi` (Mesh API by Fiesta Labs, "AI Fiesta Agent Mesh"). Canonical provider ids are `groq`, `openrouter`, `anthropic`, `google`, `meshapi`, `nvidia`, `together`, `baseten`. Unknown provider name → `400 invalid_provider_override`. Providers listed but without keys in the org are ignored. |
 
-Body: standard OpenAI chat completion request. Fields forwarded: `model` (required, canonical or any provider-specific name), `messages`, `max_tokens`, `temperature`, `top_p`, `stop`, `stream`, `stream_options`, `tools`, `tool_choice`, `response_format`, `seed`, `user`. Unknown fields are ignored. Message `content` may be a string or an array of `{"type":"text","text":…}` parts (flattened to a string); any non-text part returns `400 unsupported_content`. Assumed: image/audio inputs are out of scope for Phases 1–3.
+Body: standard OpenAI chat completion request. Fields forwarded: `model` (required, canonical or any provider-specific name), `messages`, `max_tokens`, `temperature`, `top_p`, `stop`, `stream`, `stream_options`, `tools`, `tool_choice`, `response_format`, `seed`, `user`. Unknown fields are ignored. Message `content` may be a string or an array of content parts. A text-only array is flattened to a string (parts joined with `\n`), so text requests reach providers exactly as before. **(Phase 6) Image input:** a `user` message may mix `{"type":"text","text":…}` and `{"type":"image_url","image_url":{"url":…,"detail"?:…}}` parts, where `url` is a base64 data URL (`data:image/<type>;base64,<data>`) or an `http(s)://` URL. The parts are kept in the caller's order and translated per provider (capabilities/provider-adapters.md › Phase 6). Rejected before routing with `400`: an image part in a non-`user` message, or any part type other than `text`/`image_url` (`unsupported_content`); a missing or malformed image URL (`invalid_image`). Audio, file and other part types remain out of scope.
+
+Request body limit: **20 MiB** (Phase 6; was 10 MiB). Larger bodies get `413 request_too_large` before routing. 20 MiB holds about 14 MiB of image bytes after base64; Anthropic additionally caps each image at 5 MB and a request at 32 MB, and Cloud Run caps HTTP/1 request bodies at 32 MiB. Request bodies, including images, are never logged or stored.
 
 Phase 1 forwards `tools`/`tool_choice`/`tool_calls`/`tool` messages unchanged to OpenAI-compatible providers (Groq, OpenRouter). Phase 2 translates them for Anthropic (native Messages API) and verifies them for Gemini and Mesh API, non-stream and stream (an OpenAI-SDK-style agent loop is a Phase 2 gate test).
 
@@ -69,7 +71,8 @@ Failover in streaming happens only before the first chunk is written. If the ups
 
 | HTTP | `type` | `code` | When |
 |------|--------|--------|------|
-| 400 | `invalid_request_error` | `invalid_json`, `missing_model`, `unsupported_content`, `invalid_provider_override` | Request rejected before routing |
+| 400 | `invalid_request_error` | `invalid_json`, `missing_model`, `unsupported_content`, `invalid_image`, `invalid_provider_override` | Request rejected before routing |
+| 413 | `invalid_request_error` | `request_too_large` | Body over 20 MiB; rejected before routing |
 | 401 | `authentication_error` | `invalid_api_key` | Missing, unknown, or revoked service token |
 | 404 | `invalid_request_error` | `model_not_found` (`param: "model"`) | No org provider (after header filter) offers the model, or every attempted provider answered "model not found" |
 | 402 | `insufficient_credits` | `insufficient_credits` | No candidate rate-limited, and at least one candidate out of credits / budget |

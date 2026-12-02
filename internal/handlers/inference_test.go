@@ -272,7 +272,12 @@ func TestInference_ModelNotFoundAndBadInput(t *testing.T) {
 	for _, c := range []struct{ body, code string }{
 		{`{`, "invalid_json"},
 		{`{"messages":[]}`, "missing_model"},
-		{`{"model":"llama","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}`, "unsupported_content"},
+		{`{"model":"llama","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}`, "invalid_image"},
+		{`{"model":"llama","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:text/plain;base64,aGk="}}]}]}`, "invalid_image"},
+		{`{"model":"llama","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png,raw"}}]}]}`, "invalid_image"},
+		{`{"model":"llama","messages":[{"role":"user","content":[{"type":"image_url"}]}]}`, "invalid_image"},
+		{`{"model":"llama","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"x","format":"wav"}}]}]}`, "unsupported_content"},
+		{`{"model":"llama","messages":[{"role":"system","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]}`, "unsupported_content"},
 	} {
 		resp := r.post(t, c.body, nil)
 		m := decode(t, resp)
