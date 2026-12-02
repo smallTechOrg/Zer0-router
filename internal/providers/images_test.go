@@ -1,8 +1,13 @@
 package providers
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -152,5 +157,78 @@ func TestGoogleBuildReq_PassesImageParts(t *testing.T) {
 		!strings.Contains(s, `"content":[{"type":"text","text":"Caption A"},{"type":"image_url","image_url":{"url":"data:image/png;base64,`) ||
 		!strings.Contains(s, `{"type":"image_url","image_url":{"url":"https://example.com/b.jpg"}}]`) {
 		t.Fatalf("got %s", s)
+	}
+}
+
+// Mesh API is the production path for Claude (anthropic/claude-sonnet-5.5):
+// every request path must deliver the image parts byte-for-byte as OpenAI
+// content parts: Complete, Stream, and Stream's retry without stream_options.
+func TestMeshAPI_ImagePartsIntactOnEveryPath(t *testing.T) {
+	want := `[{"type":"text","text":"Caption A"},` +
+		`{"type":"image_url","image_url":{"url":"data:image/png;base64,` + pngB64 + `","detail":"high"}},` +
+		`{"type":"text","text":"Caption B"},{"type":"image_url","image_url":{"url":"https://example.com/b.jpg"}}]`
+	req := func() *ChatRequest {
+		return &ChatRequest{Model: "anthropic/claude-sonnet-5.5", Messages: []ChatMessage{{Role: "system", Content: "Review."}, imgMsg()}}
+	}
+	// raws records each upstream body verbatim (meshServer decodes into a map).
+	check := func(t *testing.T, label string, body []byte) {
+		t.Helper()
+		var b struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(body, &b); err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		if b.Model != "anthropic/claude-sonnet-5.5" || len(b.Messages) != 2 ||
+			string(b.Messages[0].Content) != `"Review."` || string(b.Messages[1].Content) != want {
+			t.Fatalf("%s: upstream body\n%s\nwant user content %s", label, body, want)
+		}
+	}
+	var raws [][]byte
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		raws = append(raws, b)
+		n := len(raws)
+		mu.Unlock()
+		if r.Header.Get("Accept") != "text/event-stream" {
+			w.Write(meshFixture(t, "chat.json"))
+			return
+		}
+		if n == 2 { // first stream attempt: reject stream_options to force the retry path
+			w.WriteHeader(400)
+			w.Write(meshFixture(t, "error_400_stream_options.json"))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Write(meshFixture(t, "stream.sse"))
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("MESHAPI_BASE_URL", srv.URL+"/v1")
+
+	p := meshProvider(t)
+	if _, err := p.Complete(context.Background(), req(), "rsk_x"); err != nil {
+		t.Fatal(err)
+	}
+	ch, err := p.Stream(context.Background(), req(), "rsk_x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := meshDrain(t, ch); len(c) == 0 || !c[len(c)-1].Done {
+		t.Fatal("stream incomplete")
+	}
+	if len(raws) != 3 {
+		t.Fatalf("want 3 upstream calls (complete, stream, stream retry), got %d", len(raws))
+	}
+	for i, label := range []string{"complete", "stream", "stream retry without stream_options"} {
+		check(t, label, raws[i])
+	}
+	if strings.Contains(string(raws[2]), "stream_options") {
+		t.Fatal("retry still sent stream_options")
 	}
 }
