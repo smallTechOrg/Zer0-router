@@ -124,15 +124,15 @@ check the counts in the log, then unset `AES_KEY_PREVIOUS` and restart.
   3. Repo variables (non-secret, set by the bootstrap): `ROUTER0_ZER0_ISSUER` (Zer0's public URL),
      `ROUTER0_ZER0_CLIENT_ID` (default `router0`), `ROUTER0_ZER0_TENANT_ORGS` (`smalltech=<org uuid>`; the org must
      exist, and for MCP it must map to `ROUTER0_MCP_ORG`).
-  People get access through their router0 role in Zer0. A user who already belongs to another org (e.g. their
-  own, from before Zer0) signs in to that org with the role they hold there; everyone else joins the mapped org
-  with the role from Zer0.
+  People get access through their router0 role in Zer0. Everyone signing in through a Zer0 tenant lands in that
+  tenant's org (`orgs.zer0_tenant`; smalltech's is the org `05413042-…`, named smallTech), moved there from any
+  other org they were in, with the org role from Zer0 (admin: owner, editor: admin, viewer: member).
 
 ## First login
 
-On a fresh database, create the org your tenant maps to first
-(`INSERT INTO orgs (name) VALUES ('smalltech') RETURNING id;`, then use that id in
-`ROUTER0_ZER0_TENANT_ORGS`). Sign in to the dashboard with Google. Platform admin
+On a fresh database, the tenant's org is created at its first sign-in. MCP calls need it mapped to
+`ROUTER0_MCP_ORG`: create it first (`INSERT INTO orgs (name, zer0_tenant) VALUES ('smallTech', 'smalltech')
+RETURNING id;`) and use that id in `ROUTER0_ZER0_TENANT_ORGS` and `ROUTER0_MCP_ORG`. Sign in to the dashboard with Google. Platform admin
 (the Admin page) is `users.role = 'admin'`; after someone's first sign-in, grant it
 with `UPDATE users SET role = 'admin' WHERE email = '<email>';`. Existing users and
 admins are kept and linked by verified email on their first Google sign-in. Then

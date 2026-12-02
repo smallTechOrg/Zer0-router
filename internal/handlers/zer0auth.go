@@ -115,17 +115,14 @@ func (h *Zer0AuthHandler) Exchange(w http.ResponseWriter, r *http.Request) {
 		h.deny(w, c, http.StatusForbidden, "email_unverified", "Your Google email is not verified")
 		return
 	}
-	orgID, ok := h.cfg.OrgForTenant(c.Tenant)
-	if !ok {
-		h.deny(w, c, http.StatusForbidden, "tenant_not_mapped", "router0 is not set up for "+c.Tenant+". Ask a Zer0 admin.")
-		return
-	}
 	orgRole := zer0.OrgRoleFor(c.Roles)
 	if orgRole == "" {
 		h.deny(w, c, http.StatusForbidden, "no_access", "You don't have access to router0 in "+c.Tenant+". Ask a Zer0 admin.")
 		return
 	}
-	u, err := orgs.ProvisionZer0User(ctx, h.pool, orgs.Zer0Identity{Tenant: c.Tenant, Sub: c.Subject, Email: c.Email, OrgID: orgID, OrgRole: orgRole})
+	// The org is the tenant's: linked to it, else the one ROUTER0_ZER0_TENANT_ORGS names, else created now.
+	seedOrg, _ := h.cfg.OrgForTenant(c.Tenant)
+	u, err := orgs.ProvisionZer0User(ctx, h.pool, orgs.Zer0Identity{Tenant: c.Tenant, Sub: c.Subject, Email: c.Email, SeedOrgID: seedOrg, OrgRole: orgRole})
 	switch {
 	case errors.Is(err, orgs.ErrUserDisabled):
 		h.deny(w, c, http.StatusForbidden, "account_disabled", "Account is disabled")
@@ -134,7 +131,7 @@ func (h *Zer0AuthHandler) Exchange(w http.ResponseWriter, r *http.Request) {
 		h.deny(w, c, http.StatusConflict, "identity_conflict", "This email is linked to a different Zer0 account. Ask a router0 admin.")
 		return
 	case errors.Is(err, orgs.ErrOrgNotFound):
-		slog.Error("zer0: mapped org does not exist", "tenant", c.Tenant, "org_id", orgID)
+		slog.Error("zer0: ROUTER0_ZER0_TENANT_ORGS names an org that does not exist or belongs to another tenant", "tenant", c.Tenant, "org_id", seedOrg)
 		h.deny(w, c, http.StatusForbidden, "tenant_not_mapped", "router0 is not set up for "+c.Tenant+". Ask a Zer0 admin.")
 		return
 	case err != nil:
@@ -142,7 +139,7 @@ func (h *Zer0AuthHandler) Exchange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "db_error", "Failed to sign in")
 		return
 	}
-	slog.Info("zer0: signed in", "sub", c.Subject, "tenant", c.Tenant, "user_id", u.ID, "org_id", u.Org.ID, "org_role", u.Org.Role, "created", u.Created, "own_org", u.OwnOrg)
+	slog.Info("zer0: signed in", "sub", c.Subject, "tenant", c.Tenant, "user_id", u.ID, "org_id", u.Org.ID, "org_role", u.Org.Role, "created", u.Created, "org_created", u.OrgCreated, "moved_from_org", u.MovedFrom)
 	h.auth.writeSession(w, u.ID, u.Email, u.Role, u.Status, &orgJSON{ID: u.Org.ID, Name: u.Org.Name, Role: u.Org.Role})
 }
 
