@@ -125,6 +125,45 @@ func contentText(raw json.RawMessage) string {
 	return ""
 }
 
+// checkOAParts validates array content the way OpenAI-format vision APIs do:
+// parts are text or image_url; an image_url needs a base64 image data URL or
+// an http(s) URL, and is only allowed in user messages.
+func checkOAParts(m oaMsg) error {
+	var parts []struct {
+		Type     string `json:"type"`
+		ImageURL *struct {
+			URL string `json:"url"`
+		} `json:"image_url"`
+	}
+	if len(m.Content) == 0 || m.Content[0] != '[' {
+		return nil
+	}
+	if err := json.Unmarshal(m.Content, &parts); err != nil {
+		return fmt.Errorf("content must be a string or an array of parts")
+	}
+	for j, p := range parts {
+		switch p.Type {
+		case "text":
+		case "image_url":
+			if m.Role != "user" {
+				return fmt.Errorf("content[%d]: image_url is only allowed in user messages", j)
+			}
+			if p.ImageURL == nil {
+				return fmt.Errorf("content[%d]: image_url.url is required", j)
+			}
+			u := p.ImageURL.URL
+			meta, data, ok := strings.Cut(strings.TrimPrefix(u, "data:"), ",")
+			isData := strings.HasPrefix(u, "data:image/") && ok && strings.HasSuffix(meta, ";base64") && data != ""
+			if !isData && !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+				return fmt.Errorf("content[%d]: invalid image_url.url", j)
+			}
+		default:
+			return fmt.Errorf("content[%d]: unsupported part type %q", j, p.Type)
+		}
+	}
+	return nil
+}
+
 // analyseOpenAI validates the conversation and returns (scenario, round).
 func analyseOpenAI(req *oaRequest) (string, int, error) {
 	for i, t := range req.Tools {
@@ -139,6 +178,11 @@ func analyseOpenAI(req *oaRequest) (string, int, error) {
 		}
 	}
 	msgs := req.Messages
+	for i, m := range msgs {
+		if err := checkOAParts(m); err != nil {
+			return "", 0, fmt.Errorf("messages[%d]: %v", i, err)
+		}
+	}
 	lastUser := -1
 	scenario := ""
 	for i, m := range msgs {

@@ -297,3 +297,167 @@ func TestInference_BodyLimit(t *testing.T) {
 		t.Fatalf("%d %v", resp.StatusCode, m)
 	}
 }
+
+// toolCallsOf reads the tool calls of a non-stream or streamed response.
+func toolCallsOf(t *testing.T, resp *http.Response, stream bool) []any {
+	t.Helper()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d: %v", resp.StatusCode, decode(t, resp))
+	}
+	var out []any
+	if stream {
+		events, done := readSSE(t, resp)
+		if !done {
+			t.Fatal("stream not done")
+		}
+		// accumulate deltas by index: id/name arrive first, arguments in fragments
+		byIdx := map[float64]J{}
+		var order []float64
+		for _, ev := range events {
+			ch, _ := ev["choices"].([]any)
+			if len(ch) == 0 {
+				continue
+			}
+			tcs, _ := ch[0].(J)["delta"].(J)["tool_calls"].([]any)
+			for _, x := range tcs {
+				d := x.(J)
+				i, _ := d["index"].(float64)
+				acc, seen := byIdx[i]
+				if !seen {
+					acc = J{"function": J{"name": "", "arguments": ""}}
+					byIdx[i] = acc
+					order = append(order, i)
+				}
+				if id, ok := d["id"].(string); ok && id != "" {
+					acc["id"] = id
+				}
+				if fn, ok := d["function"].(J); ok {
+					af := acc["function"].(J)
+					if n, _ := fn["name"].(string); n != "" {
+						af["name"] = n
+					}
+					a, _ := fn["arguments"].(string)
+					af["arguments"] = af["arguments"].(string) + a
+				}
+			}
+		}
+		for _, i := range order {
+			out = append(out, byIdx[i])
+		}
+		return out
+	}
+	m := decode(t, resp)
+	out, _ = m["choices"].([]any)[0].(J)["message"].(J)["tool_calls"].([]any)
+	return out
+}
+
+// The production path: in prod, Claude is served by Mesh API
+// (claude-sonnet-5-5 -> anthropic/claude-sonnet-5.5), so the hero flow's image
+// parts must reach Mesh unchanged as OpenAI content parts, on both rounds of
+// the auto tool loop, streaming and not.
+func TestInference_ImagesMeshAPIToolLoop(t *testing.T) {
+	mock := mockprovider.New(mockprovider.Options{Flavour: mockprovider.MeshAPI})
+	t.Cleanup(mock.Close)
+	t.Setenv("MESHAPI_BASE_URL", mock.BaseURL())
+	ex := routing.NewExecutor(routing.Config{States: &memStates{}, MaxAttempts: 4, AttemptTimeout: 5 * time.Second})
+	h := NewInferenceHandler(InferenceConfig{
+		Resolver: oneModel{catalog.Entry{Canonical: "claude-sonnet-5-5", Provider: "meshapi",
+			ProviderModelID: "anthropic/claude-sonnet-5.5", Kind: "chat"}},
+		Priority: stubOrder{"meshapi"},
+		Keys:     stubKeys{"meshapi": {pkey("k1", "rsk_mock-ok-mesh")}},
+		Executor: ex, FirstByteTimeout: 2 * time.Second,
+		Decrypt: func(k *keys.ProviderKey) (string, error) { return string(k.Ciphertext), nil },
+	})
+	srv := httptest.NewServer(auth.ServiceTokenMiddleware(verifier{})(http.HandlerFunc(h.ChatCompletions)))
+	t.Cleanup(srv.Close)
+
+	user := visionUser()
+	var wantUser any
+	_ = json.Unmarshal([]byte(mustString(user["content"])), &wantUser)
+	wantDataURL := `"url":"data:image/png;base64,` + testPNG + `"` // byte-for-byte, no re-encoding
+
+	// upstreamUser checks the last Mesh request and returns its message count.
+	upstreamUser := func(label string) int {
+		t.Helper()
+		raw := lastMockBody(t, mock)
+		var b struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(raw, &b); err != nil {
+			t.Fatal(err)
+		}
+		var got any
+		if b.Model != "anthropic/claude-sonnet-5.5" || len(b.Messages) < 2 || b.Messages[1].Role != "user" ||
+			json.Unmarshal(b.Messages[1].Content, &got) != nil || !reflect.DeepEqual(got, wantUser) ||
+			!strings.Contains(string(raw), wantDataURL) {
+			t.Fatalf("%s: Mesh request lost or changed the image parts:\n%s", label, raw)
+		}
+		return len(b.Messages)
+	}
+
+	for _, stream := range []bool{false, true} {
+		msgs := []any{J{"role": "system", "content": "You review images."}, user}
+		req := J{"model": "claude-sonnet-5-5", "messages": msgs, "tools": visionTools(), "tool_choice": "auto", "stream": stream}
+		calls := toolCallsOf(t, postJSON(t, srv.URL, req), stream)
+		if len(calls) == 0 {
+			t.Fatalf("stream=%v: no tool call", stream)
+		}
+		upstreamUser("round 1")
+
+		tc := calls[0].(J)
+		fn := tc["function"].(J)
+		msgs = append(msgs,
+			J{"role": "assistant", "content": nil, "tool_calls": []any{J{"id": tc["id"], "type": "function",
+				"function": J{"name": fn["name"], "arguments": fn["arguments"]}}}},
+			J{"role": "tool", "tool_call_id": tc["id"], "content": "18C sunny"})
+		req["messages"] = msgs
+		resp := postJSON(t, srv.URL, req)
+		if stream {
+			events, done := readSSE(t, resp)
+			text := ""
+			for _, ev := range events {
+				if ch, _ := ev["choices"].([]any); len(ch) > 0 {
+					if c, ok := ch[0].(J)["delta"].(J)["content"].(string); ok {
+						text += c
+					}
+				}
+			}
+			if !done || text != mockprovider.ToolFinalText {
+				t.Fatalf("stream round 2: %d %q", resp.StatusCode, text)
+			}
+		} else if m := decode(t, resp); m["choices"].([]any)[0].(J)["message"].(J)["content"] != mockprovider.ToolFinalText {
+			t.Fatalf("round 2: %v", m)
+		}
+		if n := upstreamUser("round 2"); n != 4 {
+			t.Fatalf("round 2 sent %d messages, want 4", n)
+		}
+	}
+}
+
+// The OpenAI-format mocks reject malformed image parts, so the pass-through
+// tests above would fail if router0 mangled them.
+func TestMockRejectsBadImageParts(t *testing.T) {
+	mock := mockprovider.New(mockprovider.Options{Flavour: mockprovider.MeshAPI})
+	t.Cleanup(mock.Close)
+	for _, content := range []string{
+		`[{"type":"image_url","image_url":{"url":"not-a-url"}}]`,
+		`[{"type":"image_url"}]`,
+		`[{"type":"input_audio","input_audio":{}}]`,
+	} {
+		body := `{"model":"m","messages":[{"role":"user","content":` + content + `}]}`
+		req, _ := http.NewRequest("POST", mock.BaseURL()+"/chat/completions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer rsk_mock-ok-mesh")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 400 {
+			t.Fatalf("%s: mock accepted it (%d)", content, resp.StatusCode)
+		}
+	}
+}
