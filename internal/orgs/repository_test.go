@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -104,5 +105,59 @@ func TestOrgForUserAndTx(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("org missing from ListSummaries")
+	}
+}
+
+func TestTenantOrg(t *testing.T) {
+	url := os.Getenv("DATABASE_URL")
+	if url == "" {
+		t.Skip("DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	n := time.Now().UnixNano()
+	ta, tb, tc := fmt.Sprintf("ta%d", n), fmt.Sprintf("tb%d", n), fmt.Sprintf("tc%d", n)
+	var seed string
+	if err := pool.QueryRow(ctx, `INSERT INTO orgs (name) VALUES ('seed') RETURNING id::text`).Scan(&seed); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pool.Exec(ctx, `DELETE FROM orgs WHERE id = $1 OR zer0_tenant IN ($2,$3,$4)`, seed, ta, tb, tc)
+	})
+	inTx := func(tenant, seedID string) (Org, bool, error) {
+		var o Org
+		var created bool
+		err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) (err error) {
+			o, created, err = TenantOrg(ctx, tx, tenant, seedID)
+			return err
+		})
+		return o, created, err
+	}
+
+	// The seed org is linked to the tenant (name kept) and found by the link afterwards, seed or not.
+	if o, created, err := inTx(ta, seed); err != nil || o.ID != seed || o.Name != "seed" || created {
+		t.Fatalf("seed: %v %v %v", o, created, err)
+	}
+	if o, _, err := inTx(ta, ""); err != nil || o.ID != seed {
+		t.Fatalf("linked: %v %v", o, err)
+	}
+	// The seed org already belongs to another tenant, or does not exist.
+	if _, _, err := inTx(tb, seed); !errors.Is(err, ErrOrgNotFound) {
+		t.Fatalf("seed of another tenant: %v", err)
+	}
+	if _, _, err := inTx(tb, "00000000-0000-0000-0000-000000000000"); !errors.Is(err, ErrOrgNotFound) {
+		t.Fatalf("missing seed: %v", err)
+	}
+	// No link and no seed: created once, then found.
+	o, created, err := inTx(tc, "")
+	if err != nil || !created || o.Name != tc {
+		t.Fatalf("create: %v %v %v", o, created, err)
+	}
+	if again, created, err := inTx(tc, ""); err != nil || created || again.ID != o.ID {
+		t.Fatalf("create again: %v %v %v", again, created, err)
 	}
 }

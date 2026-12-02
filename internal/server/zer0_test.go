@@ -62,6 +62,10 @@ func newZer0Env(t *testing.T) *zer0Env {
 	}
 	t.Cleanup(pool.Close)
 	e := &zer0Env{t: t, pool: pool, is: fakezer0.New(t), codes: map[string]pendingCode{}}
+	// A stale tenant link left by an aborted earlier run would win over the seed org below.
+	if _, err := pool.Exec(ctx, `UPDATE orgs SET zer0_tenant = NULL WHERE zer0_tenant = 'smalltech'`); err != nil {
+		t.Fatal(err)
+	}
 	n := time.Now().UnixNano()
 	for _, p := range []*string{&e.orgID, &e.otherID} {
 		if err := pool.QueryRow(ctx, `INSERT INTO orgs (name) VALUES ($1) RETURNING id::text`, fmt.Sprintf("zer0-test-%d", n)).Scan(p); err != nil {
@@ -228,16 +232,20 @@ func TestZer0WebSignIn(t *testing.T) {
 	if _, m = e.signIn(func(c jwt.MapClaims) { c["sub"], c["email"] = sub, newEmail }); m["org"].(map[string]any)["role"] != "member" {
 		t.Fatalf("demote: %v", m)
 	}
-	// Owner stays owner even as a Zer0 viewer.
-	e.pool.Exec(ctx, `UPDATE org_members SET role='owner' WHERE user_id=$1`, userID)
-	if _, m = e.signIn(func(c jwt.MapClaims) { c["sub"], c["email"] = sub, newEmail }); m["org"].(map[string]any)["role"] != "owner" {
-		t.Fatalf("owner kept: %v", m)
+	// The seed org (ROUTER0_ZER0_TENANT_ORGS) is now linked to the tenant.
+	var linked string
+	if err := e.pool.QueryRow(ctx, `SELECT id::text FROM orgs WHERE zer0_tenant = 'smalltech'`).Scan(&linked); err != nil || linked != e.orgID {
+		t.Fatalf("tenant link: %q %v", linked, err)
 	}
+	// Zer0 admin -> org owner; the role follows Zer0 on every sign-in, so an owner who is now a viewer is demoted.
 	if _, m = e.signIn(func(c jwt.MapClaims) { c["sub"], c["email"], c["roles"] = sub, newEmail, []string{"admin"} }); m["org"].(map[string]any)["role"] != "owner" {
-		t.Fatalf("owner kept (admin): %v", m)
+		t.Fatalf("admin -> owner: %v", m)
+	}
+	if _, m = e.signIn(func(c jwt.MapClaims) { c["sub"], c["email"] = sub, newEmail }); m["org"].(map[string]any)["role"] != "member" {
+		t.Fatalf("owner demoted to member: %v", m)
 	}
 
-	// Existing password user with the same email in the mapped org -> linked, not duplicated.
+	// Existing password user with the same email in the tenant's org -> linked, not duplicated.
 	legacyEmail := fmt.Sprintf("legacy-%d@smalltech.in", time.Now().UnixNano())
 	var legacyID string
 	if err := e.pool.QueryRow(ctx, `INSERT INTO users (email, password_hash) VALUES ($1,'x') RETURNING id::text`, legacyEmail).Scan(&legacyID); err != nil {
@@ -245,7 +253,7 @@ func TestZer0WebSignIn(t *testing.T) {
 	}
 	e.pool.Exec(ctx, `INSERT INTO org_members (org_id, user_id, role) VALUES ($1,$2,'member')`, e.orgID, legacyID)
 	w, m = e.signIn(func(c jwt.MapClaims) { c["email"], c["roles"] = strings.ToUpper(legacyEmail), []string{"admin"} })
-	if w.Code != 200 || m["user"].(map[string]any)["id"] != legacyID || m["org"].(map[string]any)["role"] != "admin" {
+	if w.Code != 200 || m["user"].(map[string]any)["id"] != legacyID || m["org"].(map[string]any)["role"] != "owner" {
 		t.Fatalf("link by email: %d %v", w.Code, m)
 	}
 	// ...and the email is now bound to that Zer0 sub: another sub with it is refused.
@@ -253,20 +261,41 @@ func TestZer0WebSignIn(t *testing.T) {
 		t.Fatalf("identity conflict: %d %v", w.Code, m)
 	}
 
-	// Org mapping mismatch: the user already belongs to a different router0 org.
+	// A user who belongs to another router0 org (a personal org from before Zer0 sign-in) is moved to the
+	// tenant's org with the Zer0 role; the old org and its service tokens are left as they are.
 	otherEmail := fmt.Sprintf("other-%d@smalltech.in", time.Now().UnixNano())
 	var otherUser string
 	e.pool.QueryRow(ctx, `INSERT INTO users (email, password_hash) VALUES ($1,'x') RETURNING id::text`, otherEmail).Scan(&otherUser)
 	e.pool.Exec(ctx, `INSERT INTO org_members (org_id, user_id, role) VALUES ($1,$2,'owner')`, e.otherID, otherUser)
-	// They sign in to their own org with the role they hold there (owner), not the mapped org with Zer0's role.
-	if w, m = e.signIn(func(c jwt.MapClaims) { c["email"] = otherEmail; c["roles"] = []string{"viewer"} }); w.Code != 200 ||
-		m["org"].(map[string]any)["id"] != e.otherID || m["org"].(map[string]any)["role"] != "owner" {
-		t.Fatalf("own org: %d %v", w.Code, m)
+	e.pool.Exec(ctx, `INSERT INTO service_tokens (org_id, name, token_prefix, token_hash) VALUES ($1,'old',$2,$2)`, e.otherID, fmt.Sprintf("h-%d", time.Now().UnixNano()))
+	w, m = e.signIn(func(c jwt.MapClaims) { c["email"] = otherEmail; c["roles"] = []string{"viewer"} })
+	if w.Code != 200 || m["org"].(map[string]any)["id"] != e.orgID || m["org"].(map[string]any)["role"] != "member" {
+		t.Fatalf("moved to tenant org: %d %v", w.Code, m)
 	}
-	var mapped int
-	e.pool.QueryRow(ctx, `SELECT count(*) FROM org_members WHERE org_id = $1 AND user_id = $2`, e.orgID, otherUser).Scan(&mapped)
-	if mapped != 0 {
-		t.Fatal("a user with their own org must not be added to the mapped org")
+	if w, me := e.do(http.MethodGet, "/auth/me", m["access_token"].(string), ""); w.Code != 200 || me["org"].(map[string]any)["id"] != e.orgID {
+		t.Fatalf("/auth/me after move: %d %v", w.Code, me)
+	}
+	var inOther, otherTokens int
+	e.pool.QueryRow(ctx, `SELECT count(*) FROM org_members WHERE org_id = $1`, e.otherID).Scan(&inOther)
+	e.pool.QueryRow(ctx, `SELECT count(*) FROM service_tokens WHERE org_id = $1 AND revoked_at IS NULL`, e.otherID).Scan(&otherTokens)
+	if inOther != 0 || otherTokens != 1 {
+		t.Fatalf("old org: %d members (want 0), %d live tokens (want 1)", inOther, otherTokens)
+	}
+
+	// A tenant with no org yet gets one on its first sign-in, named after and linked to the tenant;
+	// its next sign-in lands in the same org.
+	tenant := fmt.Sprintf("t%d", time.Now().UnixNano())
+	t.Cleanup(func() {
+		e.pool.Exec(ctx, `DELETE FROM users WHERE zer0_tenant = $1`, tenant)
+		e.pool.Exec(ctx, `DELETE FROM orgs WHERE zer0_tenant = $1`, tenant)
+	})
+	w, m = e.signIn(func(c jwt.MapClaims) { c["tenant"], c["roles"] = tenant, []string{"editor"} })
+	newOrg, _ := m["org"].(map[string]any)
+	if w.Code != 200 || newOrg["id"] == e.orgID || newOrg["name"] != tenant || newOrg["role"] != "admin" {
+		t.Fatalf("new tenant: %d %v", w.Code, m)
+	}
+	if w, m = e.signIn(func(c jwt.MapClaims) { c["tenant"] = tenant }); w.Code != 200 || m["org"].(map[string]any)["id"] != newOrg["id"] {
+		t.Fatalf("new tenant, second person: %d %v", w.Code, m)
 	}
 
 	// Disabled user.
@@ -282,7 +311,6 @@ func TestZer0WebSignIn(t *testing.T) {
 		status int
 		code   string
 	}{
-		{"tenant not mapped", func(c jwt.MapClaims) { c["tenant"] = "acme" }, 403, "tenant_not_mapped"},
 		{"no role", func(c jwt.MapClaims) { c["roles"] = []string{} }, 403, "no_access"},
 		{"unknown role only", func(c jwt.MapClaims) { c["roles"] = []string{"owner"} }, 403, "no_access"},
 		{"email unverified", func(c jwt.MapClaims) { c["email_verified"] = false }, 403, "email_unverified"},

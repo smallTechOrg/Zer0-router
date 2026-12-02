@@ -25,13 +25,15 @@ func HasAtLeast(roles []string, min string) bool {
 	return roleRank[min] > 0 && roleRank[HighestRole(roles)] >= roleRank[min]
 }
 
-// OrgRoleFor maps a Zer0 router0 role to a router0 org role. router0 org roles
-// are owner/admin (may change tokens, keys, routing, aliases) and member (read
-// only), so: viewer -> member, editor -> admin, admin -> admin. An existing
-// owner stays owner (applied by the caller). "" = no access.
+// OrgRoleFor maps a Zer0 router0 role to the router0 org role, which follows it on
+// every sign-in. router0 org roles are owner/admin (may change tokens, keys, routing,
+// aliases) and member (read only), so: admin -> owner, editor -> admin, viewer -> member.
+// "" = no access.
 func OrgRoleFor(roles []string) string {
 	switch HighestRole(roles) {
-	case RoleAdmin, RoleEditor:
+	case RoleAdmin:
+		return "owner"
+	case RoleEditor:
 		return "admin"
 	case RoleViewer:
 		return "member"

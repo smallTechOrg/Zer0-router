@@ -272,7 +272,7 @@ func TestFlowSealing(t *testing.T) {
 }
 
 func TestRoleMapping(t *testing.T) {
-	for roles, want := range map[string]string{"viewer": "member", "editor": "admin", "admin": "admin", "viewer,editor": "admin", "": "", "owner": ""} {
+	for roles, want := range map[string]string{"viewer": "member", "editor": "admin", "admin": "owner", "viewer,editor": "admin", "editor,admin": "owner", "": "", "owner": ""} {
 		var rs []string
 		if roles != "" {
 			rs = strings.Split(roles, ",")
