@@ -98,6 +98,19 @@ msgs += [r.choices[0].message, {"role": "tool", "tool_call_id": call.id, "conten
 print(c.chat.completions.create(model="claude-sonnet-5-5", messages=msgs, tools=tools).choices[0].message.content)
 ```
 
+**Images (vision input).** A `user` message may mix text and `image_url` parts, OpenAI style; the order is kept:
+
+```json
+{"role": "user", "content": [
+  {"type": "text", "text": "Photo 1: storefront"},
+  {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0..."}},
+  {"type": "text", "text": "Photo 2: receipt"},
+  {"type": "image_url", "image_url": {"url": "https://example.com/receipt.jpg"}}
+]}
+```
+
+Anthropic gets native `image` blocks (base64 source with its `media_type`, or a URL source for `http(s)` URLs; JPEG, PNG, GIF and WebP only, max 5 MB per image). Gemini, Groq, OpenRouter, Mesh API, NVIDIA, Together and Baseten get the parts unchanged; a model that cannot take images answers `400 upstream_rejected_request` with the provider's message. Images are never silently dropped. Request bodies are capped at 20 MiB (`413 request_too_large`) and are never logged or stored. Text-only requests are unchanged.
+
 **Catalog.** `/v1/models` lists chat models only. Image, audio, embedding and other models are discovered and kept (dashboard **Catalog** page, kind filter; `GET /api/catalog?kind=image`), but a chat request for one returns `404 model_not_found`. "Refresh now" (`POST /api/catalog/refresh`) re-lists every provider. A model a provider added after the last refresh is found on demand at request time (60 s per-model debounce).
 
 **Aliases.** `POST /api/aliases {"alias":"smart","canonical_model":"claude-sonnet-5-5"}` (owner/admin; `GET` for any member, `DELETE /api/aliases/smart`). `model="smart"` then works and the response `model` is the canonical name. An alias that equals an existing model is rejected with `422 alias_shadows_model`; a duplicate with `409 alias_conflict`.
@@ -128,7 +141,8 @@ With the mocks: set a key's budget to `0.0001` and send requests until it shows 
 
 | HTTP | `error.code` | Meaning |
 |------|--------------|---------|
-| 400 | `invalid_json`, `missing_model`, `unsupported_content`, `invalid_provider_override` | rejected before routing |
+| 400 | `invalid_json`, `missing_model`, `unsupported_content`, `invalid_image`, `invalid_provider_override` | rejected before routing |
+| 413 | `request_too_large` | body over 20 MiB |
 | 400 | `upstream_rejected_request` | every provider rejected the request itself |
 | 401 | `invalid_api_key` | missing, unknown or revoked service token |
 | 404 | `model_not_found` | no provider the org uses offers the model |

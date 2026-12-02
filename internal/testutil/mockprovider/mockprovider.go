@@ -326,7 +326,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// readBody reads up to 32 MiB (the Anthropic Messages API request cap), enough
+// for requests with base64 images.
 func readBody(r *http.Request) []byte {
-	b, _ := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+	b, _ := io.ReadAll(io.LimitReader(r.Body, 32<<20))
 	return b
 }

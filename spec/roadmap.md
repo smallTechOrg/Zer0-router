@@ -6,7 +6,7 @@ Turn the existing Zer0 Router (Go 1.22 + Next.js 14 + Postgres + Redis) into **r
 
 **Already exists (Scaffold done, commit db85a19):** the Go binary with chi routes, JWT + invite auth, AES-GCM provider keys, six OpenAI-compatible adapters, a pool/scorer router that ignores the requested model, `request_metadata` + `request_attempts`, and a dashboard with login/keys/requests/costs/admin pages. `internal/integration/gateway_test.go` does not compile (`NewAdminHandler` arity) and is replaced in Phase 1.
 
-**Out of scope (all phases):** storing prompt/response content; smart/semantic/learned routing; billing or markup; email delivery (invites stay on-screen); OAuth/SSO; multi-org membership per user; image/audio inputs; fine-tuning/hosting; conversation storage; **embeddings API (`/v1/embeddings`; no provider consensus on a standard, and Claude has no embeddings API)**; image/TTS/music/transcription endpoints (such models are discovered only so they can be filtered out of `/v1/models`).
+**Out of scope (all phases):** storing prompt/response content; smart/semantic/learned routing; billing or markup; email delivery (invites stay on-screen); OAuth/SSO; multi-org membership per user; audio/file inputs (image inputs arrive in Phase 6); fine-tuning/hosting; conversation storage; **embeddings API (`/v1/embeddings`; no provider consensus on a standard, and Claude has no embeddings API)**; image/TTS/music/transcription endpoints (such models are discovered only so they can be filtered out of `/v1/models`).
 
 ### Common environment for every gate
 
@@ -280,6 +280,16 @@ Optional smoke: `TestSmokeOpenRouterBalance` (needs `TEST_OPENROUTER_KEY`): the 
 - **API:** `PATCH /api/tokens/{id} {"allowed_models": ["llama-3.3-70b", "fast"] | null}` (an empty list is 422: use `null` for every model, or revoke the token); `GET /api/tokens` adds `allowed_models`.
 - **Dashboard:** Tokens page "Models" column with an inline editor.
 - **Tests:** `internal/integration/phase5_test.go`.
+
+## Phase 6: Image input (vision)
+
+**Goal:** callers send OpenAI-style image parts (`image_url` with a base64 data URL or an `http(s)` URL) next to text, and every provider either receives them in its own format or the caller gets a clear 400. First consumer: the hero app's captioned-image vision review on Claude Sonnet with `tool_choice: "auto"`.
+
+- **Parsing (`internal/handlers/inference.go`):** content arrays may hold `text` and `image_url` parts; image parts only in `user` messages. A message with at least one image keeps its ordered parts in `ChatMessage.Parts` (`internal/providers/provider.go`); `Content` still holds the joined text. Text-only messages never set `Parts`, so their upstream wire format is unchanged. Errors: `unsupported_content` (other part types, image outside `user`), `invalid_image` (missing/malformed URL), `413 request_too_large` (body over 20 MiB, was 10 MiB).
+- **Anthropic:** `image` blocks, base64 source (`media_type` from the data URL; `image/jpg` → `image/jpeg`; only jpeg/png/gif/webp, anything else is `400 unsupported_image_type` before the call) or URL source, interleaved with `text` blocks in the caller's order (empty text parts dropped: Anthropic rejects empty text blocks).
+- **OpenAI-compatible providers (Groq, OpenRouter, Mesh API, NVIDIA, Together, Baseten) and Gemini's OpenAI-compatible endpoint:** the parts are forwarded unchanged (`ChatMessage.MarshalJSON`). Whether the model accepts images is the provider's call: a rejection is a `bad_request` attempt, failover proceeds, and if every candidate rejects it the caller gets `400 upstream_rejected_request` with the first provider's message.
+- **Privacy and limits:** request bodies are never logged or stored (unchanged); token usage comes from the provider, so images need no local estimate. The mock provider accepts bodies up to 32 MiB and validates Anthropic `image` blocks like the real API.
+- **Tests:** `internal/providers/images_test.go` (wire marshalling, Anthropic and Gemini translation, ordering, media-type errors), `internal/handlers/inference_images_test.go` (`parseContent`; the hero flow, images + auto tool loop, non-stream and stream, through the real Anthropic adapter to the mock; pass-through to the Groq mock; unsupported image type is a 400 with no upstream call; a 10 MB image is accepted and an over-limit body is a 413).
 
 ---
 
